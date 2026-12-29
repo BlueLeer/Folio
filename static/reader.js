@@ -540,11 +540,10 @@ Object.assign(actions, {
   },
   brief: () =>
     dialog(
-      '案件信息',
-      formFields() + '<small>案情仅用于筛选重点。保存后重新排序，保留手动标记和已有笔记。</small>',
-      btn('delcase:' + c.id, '删除案件', 'text danger') +
-        '<div class="space"></div>' +
-        btn('setbrief', '保存并更新重点', 'solid'),
+      '案情介绍与案名',
+      formFields() + '<small>案情仅用于辅助筛选重点事实。保存后重新排序，保留人工核对记录与已有笔记。</small>',
+      btn('setbrief', '保存并更新重点', 'solid'),
+      'brief',
     ),
   delcase: async (id) => {
     const info = c && c.id === id ? { id: c.id, name: c.display_name, count: c.docs.length, version: c.version } : caseList.find((x) => x.id === id)
@@ -683,59 +682,64 @@ function toolbar() {
  <div class="line scale">${pin}${pin ? '<span class="divider"></span>' : ''}${ib('minus', 'minus', '缩小', zoom <= 50)}${btn('fit', zoom + '%', 'percent', false, '适应宽度')}${ib('plus', 'plus', '放大', zoom >= 300)}<span class="divider"></span>${ib('rotate', 'rotate', '旋转')}</div></div>`
 }
 function reviewToolsParts() {
-  const hasLayout = c.docs.some((x) => x.profile) || (c.checks && c.checks.length)
   const classic = c.docs.some((x) => x.kind !== '其他') || c.demo
-  const factCount = c.case_facts?.facts?.length || 0
-  const staleDot = c.facts_export_status?.is_stale ? '<em class="stale-dot" title="已有事实/裁决变更，上次导出已过期">旧稿过期</em>' : ''
-  const delivCount = c.deliverables?.evidence?.included_count || 0
-  const delivStale = c.deliverables?.export_status?.any_stale
-    ? '<em class="stale-dot" title="目录或底稿导出后已有改动，请重新导出">旧稿过期</em>'
-    : ''
-  const covActive = c.coverage?.queue_summary?.active_total || 0
+  const dvProg = c.decision_view?.progress
+  const hasCaseFacts = Boolean(c.case_facts?.facts?.length)
+  const pendingAudit = hasCaseFacts
+    ? Math.max(0, (dvProg?.total || 0) - (dvProg?.decided || 0)) + (dvProg?.stale || 0)
+    : (c.checks || []).length
   const dupPending = c.ledger?.summary?.duplicate_candidates_pending || 0
-  const issueBadge = covActive + dupPending
-  const draftStale = c.deliverables?.export_status?.draft?.is_stale
-    ? '<em class="stale-dot" title="起诉状初稿导出后已有变动，请重新导出">旧稿过期</em>'
-    : ''
+  const delivCount = c.deliverables?.evidence?.included_count || 0
+  const expSt = c.deliverables?.export_status || {}
+  const anyStale = Boolean(
+    expSt.any_stale || expSt.draft?.is_stale || expSt.client_checklist?.is_stale || c.facts_export_status?.is_stale,
+  )
+  const staleDot = anyStale ? '<em class="stale-dot" title="已有事实、裁决或目录改动，部分旧导出已过期">旧稿过期</em>' : ''
+
+  // 顶栏严格收敛为 3 个按办案顺序递进的主入口：① 事实与核查 → ② 争点与对账 → ③ 交付与出稿
   const primary =
-    btn('issues', '争点核验' + (issueBadge ? ' <em>' + issueBadge + '</em>' : '') + draftStale, 'outline') +
-    btn('deliverables', '证据目录' + (delivCount ? ' <em>' + delivCount + '</em>' : '') + delivStale, 'outline') +
-    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline')
-  const secondary =
-    btn('brief', icon('note') + '案情介绍', 'plain') +
-    (hasLayout
-      ? btn(
-          'audit',
-          icon('search') + '材料核查' + (c.checks.length ? ' <em>' + c.checks.length + '</em>' : ''),
-          'outline',
-        )
+    btn('facts', '事实与核查' + (pendingAudit ? ' <em>' + pendingAudit + '</em>' : ''), 'outline') +
+    btn('issues', '争点与对账' + (dupPending ? ' <em>' + dupPending + '</em>' : ''), 'outline') +
+    btn(
+      'deliverables',
+      '交付与出稿' + (!anyStale && delivCount ? ' <em>' + delivCount + '</em>' : '') + staleDot,
+      'outline primary-entry',
+    )
+
+  // 低频运维、版本对比与高危删案统一收进最右侧「···」案件管理菜单
+  const menu =
+    btn('brief', icon('note', 15) + '案情介绍与案名', 'plain') +
+    (!c.demo ? btn('reorg', icon('rotate', 15) + '重新整理案卷', 'plain') : '') +
+    (c.reorg_diff ? btn('diff', icon('search', 15) + '查看改前对比', 'plain') : '') +
+    (c.reprocessed_from
+      ? `<a class="plain" href="#${c.reprocessed_from.id}">${icon('left', 15)}返回原案 · v${c.reprocessed_from.version}</a>`
       : '') +
-    (c.reorg_diff ? btn('diff', '改前对比', 'outline') : '') +
-    (!c.demo ? btn('reorg', '重新整理', 'outline') : '') +
-    (classic
-      ? '<a class="outline" href="/classic#' + c.id + '">旧版演示 ' + icon('right', 15) + '</a>'
-      : '')
-  const moreBadge = hasLayout && c.checks.length ? c.checks.length : 0
-  return { primary, secondary, moreBadge }
+    btn('brain', icon('edit', 15) + '全案精读配置（高级）', 'plain') +
+    (classic ? `<a class="plain" href="/classic#${c.id}">${icon('right', 15)}旧版演示</a>` : '') +
+    '<hr class="menu-sep">' +
+    btn('delcase:' + c.id, icon('trash', 15) + '删除本案', 'plain danger')
+
+  return { primary, menu }
 }
 function renderTopBar() {
   if (!c) return
   const top = $('#top')
   top.classList.add('case-top')
-  const { primary, secondary, moreBadge } = reviewToolsParts()
+  const { primary, menu } = reviewToolsParts()
   top.innerHTML = `<div class="top-ident">${brand}<span class="divider top-crumb-part"></span>${btn(
     'cases',
     '全部案件',
     'crumb top-crumb-part',
   )}<span class="sep top-crumb-part">/</span><strong class="caseTitle truncate" title="${esc(
     c.display_name,
-  )}">${esc(c.display_name)}</strong>${c.demo ? '<em class="demo-tag">模拟</em>' : ''}</div><div class="space top-spacer"></div>${local}<div class="top-primary">${primary}</div><div class="top-secondary">${secondary}</div><details class="top-more"><summary class="outline" aria-label="更多操作">更多${
-    moreBadge ? ' <em>' + moreBadge + '</em>' : ''
-  }${icon('down', 14)}</summary><div class="top-more-menu">${btn(
+  )}">${esc(c.display_name)}</strong>${c.demo ? '<em class="demo-tag">模拟</em>' : ''}</div><div class="space top-spacer"></div>${local}<div class="top-primary">${primary}</div><details class="top-more"><summary class="outline" aria-label="案件管理" title="案件管理（案情、重整、改前对比、删案）">${icon(
+    'more',
+    16,
+  )}<span class="more-lbl">管理</span></summary><div class="top-more-menu">${btn(
     'cases',
     icon('folder', 15) + '全部案件',
     'plain top-more-cases',
-  )}${secondary}</div></details>`
+  )}${menu}</div></details>`
 }
 let factLinks = []
 let decisionTargets = []
@@ -775,9 +779,9 @@ function renderDeliverablesModal() {
   const sum = ib.summary || {}
 
   const tabs = [
-    ['evidence', `证据目录（拟对外 · ${ev.included_count || 0}）`],
-    ['internal', `内部核验与补证（仅内部 · ${sum.questions_total || 0}）`],
-    ['history', '导出版本总览'],
+    ['evidence', `① 对外《证据目录》（${ev.included_count || 0} 组）`],
+    ['internal', `② 委托人清单与内部底稿（${sum.questions_total || 0}）`],
+    ['history', '③ 全部文书与导出版本'],
   ]
   const tabBar = `<div class="f-tabs">${tabs
     .map(([k, lbl]) => btn('delivtab:' + k, lbl, delivTab === k ? 'solid tiny' : 'outline tiny'))
@@ -973,9 +977,13 @@ function renderDeliverablesModal() {
           )
           .join('')
         const canExport = act !== 'dlfacts:docx' || Boolean(c.case_facts?.facts?.length)
-        return `<div class="f-thread"><div class="bar"><h4>${esc(title)}</h4>${
-          canExport ? btn(act, btnLbl, 'outline tiny') : '<small>需先完成全案事实精读</small>'
-        }</div>${renderExportBannerFor(st, title)}${
+        const extraBtns =
+          act === 'dlfacts:docx' && canExport
+            ? btn('dlfacts:html', '离线看板 (.html)', 'outline tiny') + btn('dlfacts:md', 'Markdown (.md)', 'outline tiny')
+            : ''
+        return `<div class="f-thread"><div class="bar"><h4>${esc(title)}</h4><div class="line">${
+          canExport ? btn(act, btnLbl, 'outline tiny') + extraBtns : '<small>需先完成全案事实精读</small>'
+        }</div></div>${renderExportBannerFor(st, title)}${
           rows ? `<ul class="exp-hist-list">${rows}</ul>` : '<small>暂无历史导出记录。</small>'
         }</div>`
       })
@@ -1195,16 +1203,18 @@ function renderCaseFacts(cf) {
   const st = cf.stats || {}
   const deliv = c.facts_delivery
   const tabBar = `<div class="f-tabs">${[
-    ['threads', '线索与裁决'],
+    ['threads', '冲突与裁决'],
+    ['checks', `材料交叉核查（${(c.checks || []).length}）`],
     ['timeline', '时间线'],
     ['matrix', '对照矩阵'],
-    ['narrative', '事实经过与导出'],
+    ['narrative', '事实经过'],
   ]
     .map(([k, lbl]) => btn('facttab:' + k, lbl, factsTab === k ? 'solid tiny' : 'outline tiny'))
     .join('')}</div>`
   const scopeStr = deliv && deliv.scope_notes ? ' · ' + deliv.scope_notes.join('；') : ''
   let bodyHtml = decHtml + threadHtml + (rest ? `<div class="f-thread"><h4>其余事实</h4>${rest}</div>` : '') + claimsHtml
-  if (deliv && factsTab === 'timeline') bodyHtml = renderTimelineView(deliv)
+  if (factsTab === 'checks') bodyHtml = `<small>按本卷当前记载做跨材料比对，点击任意材料芯片直达原图对应位置。</small>` + (reviewList() || '<p>暂无可比对的跨材料线索。</p>')
+  else if (deliv && factsTab === 'timeline') bodyHtml = renderTimelineView(deliv)
   else if (deliv && factsTab === 'matrix') bodyHtml = renderMatrixView(deliv)
   else if (deliv && factsTab === 'narrative') bodyHtml = renderNarrativeView(deliv)
   return (
@@ -1213,6 +1223,17 @@ function renderCaseFacts(cf) {
     tabBar +
     bodyHtml
   )
+}
+function renderLocalFactsAudit() {
+  const tabBar = `<div class="f-tabs">${[
+    ['checks', `跨材料核查（${(c.checks || []).length}）`],
+    ['brain', '补充全案精读（可选）'],
+  ]
+    .map(([k, lbl]) => btn('facttab:' + k, lbl, (factsTab === 'brain' ? 'brain' : 'checks') === k ? 'solid tiny' : 'outline tiny'))
+    .join('')}</div>`
+  if (factsTab === 'brain') return tabBar + brainModalHtml()
+  const tip = `<div class="exp-banner">当前展示本机离线跨材料核查线索；如需跨文档时间线与对照矩阵，可切换到「补充全案精读（可选）」。</div>`
+  return tabBar + tip + (reviewList() || '<p>当前暂无跨材料核查线索。</p>')
 }
 function brainModalHtml() {
   return (
@@ -1328,21 +1349,8 @@ function scheduleExportRefresh(delayMs = 600) {
 
 Object.assign(actions, {
   audit: () => {
-    dialog(
-      '材料核查',
-      '<small>按本卷当前记载比对。点击材料名称，回看对应位置。</small>' +
-        (reviewList() || '<p>暂无可比对的关联项。</p>') +
-        (c.reprocessed_from
-          ? '<a href="#' +
-            c.reprocessed_from.id +
-            '" class="text">返回原案 · v' +
-            c.reprocessed_from.version +
-            '</a>'
-          : ''),
-      '',
-      'audit',
-    )
-    modal.classList.add('audit')
+    factsTab = 'checks'
+    actions.facts()
   },
   see: jumpCheck,
   seefact: (idx) => jumpTarget(factLinks[+idx]),
@@ -1380,7 +1388,7 @@ Object.assign(actions, {
         : btn('dldeliv:internal', '导出《内部核验底稿》(.docx)', 'solid tiny') +
           btn('dldeliv:client_checklist', '导出委托人清单 (.docx)', 'outline tiny') +
           btn('dldeliv:evidence', '导出证据目录 (.docx)', 'outline tiny')
-    dialog('证据目录与内部核验底稿（理卷 · Folio）', renderDeliverablesModal(), foot, 'deliverables')
+    dialog('交付与出稿（理卷 · Folio）', renderDeliverablesModal(), foot, 'deliverables')
     modal.classList.add('audit', 'wide-modal')
     if (delivTab === 'evidence' && editingEvDoc && $('#evTitle')) captureEvEditBaseline()
     else clearEvEditTracking()
@@ -1530,17 +1538,24 @@ Object.assign(actions, {
   },
   facts: () => {
     if (c.case_facts && c.case_facts.facts && c.case_facts.facts.length) {
+      if (factsTab === 'brain') factsTab = 'threads'
       dialog(
-        '全案事实表（点击任意记载直达原图高亮）',
+        '事实与核查（点击任意记载直达原图高亮）',
         renderCaseFacts(c.case_facts),
-        btn('dlfacts:docx', '导出 Word', 'outline tiny') +
-          btn('dlfacts:html', '离线看板', 'outline tiny') +
-          btn('brain', '更换模型 / 导入 JSON', 'outline tiny'),
+        btn('brain', '更新全案精读 / 导入 JSON', 'outline tiny') +
+          btn('deliverables', '前往「交付与出稿」', 'solid tiny'),
         'facts',
       )
       modal.classList.add('audit', 'wide-modal')
     } else {
-      actions.brain()
+      if (!['checks', 'brain'].includes(factsTab)) factsTab = 'checks'
+      dialog(
+        '事实与核查（本机离线）',
+        renderLocalFactsAudit(),
+        btn('deliverables', '前往「交付与出稿」', 'solid tiny'),
+        'facts',
+      )
+      modal.classList.add('audit', 'wide-modal')
     }
   },
   brain: () => {
@@ -2746,7 +2761,7 @@ async function openIssuesModal(keepScroll = false, opts = {}) {
   if (opts.nextCovFilter !== undefined) covLayerFilter = opts.nextCovFilter
   if (opts.resetPreview) issuePreview = emptyIssuePreview()
   if (keepScroll) issueScrollTop = prevScroll
-  dialog(`争点核验与资金对账（${esc(issueData.cause_template)}）`, renderIssuesModal(opts), issuesModalFooter(), 'issues')
+  dialog(`争点与对账（${esc(issueData.cause_template)}）`, renderIssuesModal(opts), issuesModalFooter(), 'issues')
   modal.classList.add('audit', 'wide-modal', 'issues-modal')
   const newPane = $('#issueLeftPane')
   if (newPane && keepScroll) newPane.scrollTop = issueScrollTop
