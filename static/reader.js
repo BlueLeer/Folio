@@ -1,0 +1,1551 @@
+const $ = (s) => document.querySelector(s),
+  all = (s) => [...document.querySelectorAll(s)]
+const modal = $('#dialog'),
+  app = $('#app')
+const esc = (x) =>
+  String(x ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+const glyph = {
+  left: 'M15 6l-6 6 6 6',
+  right: 'M9 6l6 6-6 6',
+  down: 'M6 9l6 6 6-6',
+  plus: 'M5 12h14M12 5v14',
+  minus: 'M5 12h14',
+  close: 'M6 6l12 12M18 6L6 18',
+  check: 'M4 12l5 5L20 6',
+  more: 'M5 12h.5M12 12h.5M19 12h.5',
+  doc: 'M5 3h9l5 5v13H5z M14 3v6h5M9 13h6M9 17h5',
+  folder: 'M3 6a1 1 0 0 1 1-1h6l2 2h8a1 1 0 0 1 1 1v11H3zM3 10h18',
+  upload: 'M12 16V3M6 9l6-6 6 6M4 15v6h16v-6',
+  arrow: 'M4 12h16M14 6l6 6-6 6',
+  lock: 'M6 10h12v10H6zM8 10V7a4 4 0 0 1 8 0v3M12 14v2',
+  edit: 'M16 4l4 4M4 20l5-1L21 7l-4-4L5 15z',
+  flag: 'M5 21V4l6-1 4 2 5-1v10l-5 1-4-2-6 1',
+  trash: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7',
+  rotate: 'M4 11a8 8 0 1 1 2 7M4 4v7h7',
+  loc: 'M6 18L18 6M7 6h11v11',
+  note: 'M4 4h16v11l-5 5H4zM14 20v-6h6M8 9h8M8 13h3',
+  fit: 'M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5',
+  star: 'M12 3l3 6 6 1-4.5 4.5 1 6-5.5-3-5.5 3 1-6L3 10l6-1z',
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  book: 'M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14',
+  copy: 'M9 8h11v13H9zM5 16H3V3h11v2',
+}
+const icon = (k, w = 17) =>
+  `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${k === 'more' ? 3.2 : 1.7}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${glyph[k]}"/></svg>`
+const btn = (a, t, cls = '', off = false, title = '') =>
+  `<button type="button" data-do="${a}" class="${cls}" ${off ? 'disabled' : ''} ${title ? 'aria-label="' + esc(title) + '" title="' + esc(title) + '"' : ''}>${t}</button>`
+const ib = (a, k, title, off = false) => btn(a, icon(k), 'ib', off, title)
+const brand = `<a class="brand" href="#cases" title="理卷 · Folio"><img width="31" src="/static/logo.svg" alt="">理卷</a>`
+const local = `<span class="local">${icon('lock', 15)}仅本机处理</span>`
+let c,
+  d,
+  page = 0,
+  tab = 0,
+  expanded = false,
+  allNotes = false,
+  focus = null,
+  zoom = 100,
+  rotation = 0,
+  selection = null
+let unpacked = new Set(),
+  files = [],
+  timer,
+  submitting = false,
+  collapsed = new Set(),
+  pending = null
+const ordered = () => c.groups.flatMap((g) => c.docs.filter((x) => x.category === g))
+const done = (x) => x.checked && x.items.every((i) => i.status === 'confirmed')
+const byId = (id) => c.docs.find((x) => x.id === id)
+const item = (id) => d.items.find((x) => x.id === id)
+const field = (i) => c.records.find((r) => r.id === i.rid)
+const findMark = (id) => c.docs.flatMap((x) => x.marks).find((x) => x.id === id)
+const currentPage = () => d.spans.filter((s) => s.page === page)
+const actions = {}
+function toast(t) {
+  clearTimeout(timer)
+  const el = $('#toast')
+  ;(modal.open ? modal : document.body).append(el)
+  el.textContent = t
+  timer = setTimeout(() => {
+    el.textContent = ''
+  }, 4500)
+}
+function close() {
+  document.body.append($('#toast'))
+  modal.classList.remove('audit', 'wide-modal')
+  modal.close()
+  modal.innerHTML = ''
+}
+function dialog(title, content, footer = '') {
+  close()
+  modal.innerHTML = `<div class="bar"><h2>${title}</h2>${ib('close', 'close', '关闭')}</div>${content}${footer ? `<footer>${footer}</footer>` : ''}`
+  modal.showModal()
+}
+function busy(t) {
+  close()
+  modal.innerHTML = `<div class="line"><div class="spin"></div><h2>${t}</h2></div><p>正在本机处理，完成后会自动打开。</p>`
+  modal.showModal()
+}
+modal.oncancel = (e) => {
+  if ($('.spin')) e.preventDefault()
+  else close()
+}
+async function api(path, data, version) {
+  const options = data
+    ? {
+        method: 'POST',
+        body: data,
+        headers: { 'X-Case': 'local', 'X-Version': String(version ?? c?.version ?? 0) },
+      }
+    : {}
+  if (typeof data === 'string') options.headers['Content-Type'] = 'application/json'
+  const res = await fetch('/api/' + path, options)
+  if (!res.ok) throw Error((await res.json().catch(() => ({}))).error || '操作失败，请刷新页面后重试')
+  return res.json()
+}
+async function save(op, data = {}, after) {
+  const id = d.id,
+    old = page
+  c = await api(c.id + '/reading', JSON.stringify({ op, doc: id, page, ...data }))
+  d = byId(id)
+  page = Math.min(old, d.pages - 1)
+  close()
+  if (after) after()
+  else draw(true)
+}
+function formFields() {
+  return `<label>案件名称 <small>选填</small><input id="caseName" maxlength="180" placeholder="留空时根据材料自动命名" value="${esc(c?.name)}"></label>
+ <label>案情介绍 <small>选填</small><textarea rows="4" maxlength="5000" id="brief" placeholder="例如，我代理卖方，买方收货后只付了部分货款。请重点关注付款期限和签收记录。">${esc(c?.brief)}</textarea></label>`
+}
+const caseFields = () => ({ name: $('#caseName').value, brief: $('#brief').value })
+function header() {
+  $('#top').innerHTML =
+    brand +
+    `<span class="divider"></span><span class="subtitle">律师办案助手</span><div class="space"></div>${local}`
+}
+let caseList = []
+async function cases() {
+  header()
+  $('#top').insertAdjacentHTML('beforeend', btn('create', icon('plus') + '新建案件', 'solid'))
+  caseList = await api('list')
+  app.innerHTML = `<div class="library"><div class="bar"><h1>全部案件</h1>${btn('demo', icon('book') + '体验模拟案卷', 'text')}</div>
+ <div class="panel">${
+   caseList
+     .map(
+       (x) => `<div class="case-row"><a href="#${x.id}" class="case-link">${icon('folder', 22)}<strong>${esc(x.name)}</strong>${x.demo ? '<em>模拟</em>' : ''}<span class="space"></span><small>已核对 ${x.checked} / ${x.count}</small><small>${x.time}</small>${icon('right')}</a>${ib('delcase:' + x.id, 'trash', '删除案件 ' + x.name)}</div>`,
+     )
+     .join('') || '<p>暂时没有案卷，可以从模拟案卷开始。</p>'
+ }</div></div>`
+}
+function dropzone() {
+  return `<button type="button" id="drop" data-do="pick">${icon('upload', 24)}<strong>点击上传或拖入材料</strong><small>PDF、Word（.docx）、JPG、PNG · 单次最多 60 MB</small></button><div id="queue"></div>`
+}
+function create() {
+  header()
+  $('#top').insertAdjacentHTML('beforeend', btn('cases', icon('folder') + '全部案件', 'outline'))
+  app.innerHTML = `<div class="create"><div class="bar"><h1>新建案件</h1>${btn('demo', icon('book') + '体验模拟案卷', 'text')}</div>
+ <section class="panel">${formFields()}<div class="label bar">案件材料 <small id="count"></small></div>${dropzone()}
+ ${btn('submit', '开始整理案件' + icon('arrow'), 'solid wide', !files.length)}</section></div>`
+  queue()
+}
+function queue() {
+  $('#queue').innerHTML = files
+    .map(
+      (f, i) =>
+        `<div class="line">${icon('doc')}<span class="truncate">${esc(f.name)}</span><div class="space"></div><small>${Math.max(1, Math.round(f.size / 1024))} KB</small>${ib('removefile:' + i, 'close', '移除')}</div>`,
+    )
+    .join('')
+  if ($('#count')) $('#count').textContent = files.length ? files.length + ' 份文件' : ''
+  $('[data-do=submit]').disabled = !files.length
+}
+async function addFiles(list) {
+  const errors = []
+  for (const f of list) {
+    if (!/\.(jpe?g|png|pdf|docx)$/i.test(f.name)) {
+      errors.push(f.name + ' 格式暂不支持')
+      continue
+    }
+    if (files.reduce((a, b) => a + b.size, f.size) > 60 * 1024 * 1024) {
+      errors.push('单次上传不能超过 60 MB')
+      break
+    }
+    f.sha = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await f.arrayBuffer())), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('')
+    if (files.some((x) => x.sha === f.sha) || c?.sources.some((x) => x.sha === f.sha)) {
+      if (!confirm(f.name + ' 与已添加的文件内容相同，仍保留副本吗？')) continue
+      f.keep = true
+    }
+    files.push(f)
+  }
+  queue()
+  if (errors.length) toast(errors.join(' · '))
+}
+async function start(mode) {
+  const data = new FormData()
+  data.append('mode', mode)
+  data.append('smart', 1)
+  const old = c?.docs.length || 0
+  if (c) data.append('id', c.id)
+  else if (mode === 'upload') for (const [k, v] of Object.entries(caseFields())) data.append(k, v)
+  else data.append('brief', '代理卖方追索货款，关注付款约定、交付和转账。')
+  if (mode === 'upload')
+    for (const f of files) {
+      data.append('files', f)
+      if (f.keep) data.append('keep', f.sha)
+    }
+  const submit = $('[data-do=submit]')
+  if (submit) submit.disabled = true
+  const loading = document.createElement('dialog')
+  loading.innerHTML =
+    '<div class="line"><div class="spin"></div><h2>正在整理材料</h2></div><p>本机识别文字、整理目录并提取重点事实…</p>'
+  document.body.append(loading)
+  loading.oncancel = (e) => e.preventDefault()
+  loading.showModal()
+  try {
+    c = await api('import', data)
+    files = []
+    close()
+    if (location.hash !== '#' + c.id) history.pushState(null, '', '#' + c.id)
+    select(c.docs[old])
+    draw()
+    if (c.errors.length) dialog('部分文件未导入', c.errors.map((e) => `<p>${esc(e)}</p>`).join(''))
+  } finally {
+    loading.remove()
+    if (submit) submit.disabled = false
+  }
+}
+function pageRotation(doc, n) {
+  return doc.turns?.[doc.refs[n].join('/')] ?? doc.rotation ?? 0
+}
+function select(doc, n = 0) {
+  unpacked.clear()
+  d = doc
+  page = n
+  tab = 0
+  focus = null
+  selection = null
+  expanded = false
+  zoom = 100
+  rotation = pageRotation(doc, n)
+  allNotes = false
+  collapsed.delete(doc.category)
+}
+async function route() {
+  close()
+  files = []
+  c = null
+  d = null
+  collapsed.clear()
+  const [id, startAt] = location.hash.slice(1).split('/')
+  if (id === 'cases') return cases()
+  if (!/^[\da-f]{32}$/.test(id)) return create()
+  header()
+  app.innerHTML = '<div class="create line"><i class="spin"></i>正在打开案卷…</div>'
+  c = await api(id)
+  select(byId(startAt) || ordered().find((x) => !done(x)) || ordered()[0])
+  draw()
+  if (startAt === 'checks') actions.audit()
+  if (startAt === 'diff' && c.reorg_diff) actions.diff()
+  if (startAt === 'facts') actions.facts()
+}
+Object.assign(actions, {
+  close,
+  create: () => (location.hash = 'new'),
+  cases: () => (location.hash = 'cases'),
+  demo: () => start('demo'),
+  extra: () => start('extra'),
+  submit: () => start('upload'),
+  pick: () => $('#upload').click(),
+  removefile: (i) => {
+    files.splice(i, 1)
+    queue()
+  },
+  append: () => {
+    if (c.demo) {
+      dialog(
+        '补充模拟材料',
+        '<p>将模拟退货单加入当前案卷，原有材料和笔记将保留。</p>',
+        btn('extra', '补入退货单', 'solid'),
+      )
+      return
+    }
+    files = []
+    dialog('补充材料', dropzone(), btn('submit', '整理材料', 'solid', true))
+  },
+  brief: () =>
+    dialog(
+      '案件信息',
+      formFields() + '<small>案情仅用于筛选重点。保存后重新排序，保留手动标记和已有笔记。</small>',
+      btn('delcase:' + c.id, '删除案件', 'text danger') +
+        '<div class="space"></div>' +
+        btn('setbrief', '保存并更新重点', 'solid'),
+    ),
+  delcase: async (id) => {
+    const info = c && c.id === id ? { id: c.id, name: c.display_name, count: c.docs.length, version: c.version } : caseList.find((x) => x.id === id)
+    if (!info) return
+    if (
+      !confirm(
+        `确定删除案件「${info.name}」（共 ${info.count} 份材料）？\n该案件的原件副本、识别记录和笔记将一并彻底删除，无法恢复。`,
+      )
+    )
+      return
+    await api(info.id + '/delete', '{}', info.version)
+    close()
+    toast('案件已删除')
+    if (c && c.id === info.id) location.hash = 'cases'
+    else await cases()
+  },
+  setbrief: async () => {
+    const values = caseFields()
+    busy('正在更新重点')
+    try {
+      await save('brief', values)
+      toast('已更新重点事实')
+    } catch (e) {
+      close()
+      throw e
+    }
+  },
+})
+$('#upload').onchange = (e) => {
+  const list = [...e.target.files]
+  e.target.value = ''
+  addFiles(list).catch((e) => toast(e.message))
+}
+document.ondragover = (e) => {
+  e.preventDefault()
+  $('#drop')?.classList.add('over')
+}
+document.ondragleave = (e) => {
+  if (!e.relatedTarget || e.target.id === 'drop') $('#drop')?.classList.remove('over')
+}
+document.ondrop = (e) => {
+  e.preventDefault()
+  if (!$('#drop')) return toast('请先打开新建案件或补充材料')
+  $('#drop').classList.remove('over')
+  addFiles([...e.dataTransfer.files]).catch((e) => toast(e.message))
+}
+
+const side = () => {
+  const count = c.docs.filter(done).length
+  return `<aside><div class="bar strip"><h2>材料目录</h2>${c.demo && c.docs.some((x) => x.kind === '退货单') ? '' : ib('append', 'plus', c.demo ? '补入模拟退货单' : '补充材料')}</div>
+ <div class="directory">${c.groups
+   .map((g, i) => {
+     const docs = c.docs.filter((x) => x.category === g)
+     if (!docs.length) return ''
+     return `<div class="group">${btn('group:' + i, icon(collapsed.has(g) ? 'right' : 'down', 14) + esc(g) + `<small>${docs.length}</small>`, 'groupTitle')}
+  ${
+    collapsed.has(g)
+      ? ''
+      : docs
+          .map(
+            (x) => `<div class="file ${x === d ? 'active' : ''}">
+   ${btn(
+     'doc:' + x.id,
+     icon('doc', 18) +
+       `<span class="truncate">${esc(x.title)}</span>` +
+       (done(x) ? icon('check', 15) : x.doubtful ? icon('flag', 15) : `<small>${x.pages}页</small>`),
+     'doc',
+     false,
+     x.title,
+   )}
+   ${ib('manage:' + x.id, 'more', '整理 ' + x.title)}</div>`,
+          )
+          .join('')
+  }</div>`
+   })
+   .join('')}</div>
+ <div class="progress">${btn('sources', icon('folder') + '原始文件' + icon('right', 14), 'text')}
+ <div class="bar"><span>已核对</span><b>${count} / ${c.docs.length} 份</b></div><progress value="${count}" max="${c.docs.length}"></progress></div></aside>`
+}
+let showFactPins = 'auto' // 'auto'（默认：<=8条全显，>8条显重点） | 'all' | 'off'
+function itemBoxes(x) {
+  return (x?.regions?.length ? x.regions : x?.boxes?.length ? x.boxes : [x?.box]).filter(Boolean)
+}
+function displayFacts() {
+  if (!d) return []
+  const key = paragraphs((d.items || []).filter((i) => i.key))
+  const rest = (d.items || []).filter((i) => !i.key)
+  return [
+    ...key.map((it, i) => ({ it, idx: i + 1, isKey: true })),
+    ...rest.map((it, i) => ({ it, idx: key.length + i + 1, isKey: false })),
+  ]
+}
+function pageFactItems() {
+  return displayFacts().filter(({ it }) => it.page === page && itemBoxes(it).length)
+}
+function pageFactBoxes() {
+  if (showFactPins === 'off' || !d) return []
+  const onPage = pageFactItems()
+  const list =
+    showFactPins === 'all' || onPage.length <= 8
+      ? onPage
+      : onPage.filter(({ it, isKey }) => isKey || (focus && focus.id === it.id))
+  return list
+    .map(({ it, idx, isKey }) => {
+      const regs = itemBoxes(it)
+      const x0 = Math.min(...regs.map((b) => b[0]))
+      const y0 = Math.min(...regs.map((b) => b[1]))
+      const x1 = Math.max(...regs.map((b) => b[0] + b[2]))
+      const y1 = Math.max(...regs.map((b) => b[1] + b[3]))
+      return { it, idx, isKey, box: [x0, y0, Math.max(0.01, x1 - x0), Math.max(0.01, y1 - y0)] }
+    })
+    .sort((a, b) => b.box[2] * b.box[3] - a.box[2] * a.box[3])
+}
+function pinLabel() {
+  const onPage = pageFactItems()
+  if (!onPage.length) return ''
+  const shown = pageFactBoxes().length
+  const txt =
+    showFactPins === 'off'
+      ? '事实标注: 关'
+      : shown < onPage.length
+        ? `事实标注: 重点(${shown}/${onPage.length})`
+        : `事实标注: 全部(${shown})`
+  return btn('togglepins', txt, showFactPins === 'off' ? 'plain tiny' : 'outline tiny', false, '点击切换：重点标注 / 全部标注 / 隐藏')
+}
+function toolbar() {
+  return `<div class="strip bar"><strong class="truncate">${esc(d.title)}</strong>
+ <div class="line pager">${ib('prev', 'left', '上一页', page === 0)}<span>${page + 1} / ${d.pages}</span>${ib('next', 'right', '下一页', page === d.pages - 1)}</div>
+ <div class="line scale">${pinLabel()}${pinLabel() ? '<span class="divider"></span>' : ''}${ib('minus', 'minus', '缩小', zoom <= 50)}${btn('fit', zoom + '%', 'percent', false, '适应宽度')}${ib('plus', 'plus', '放大', zoom >= 300)}<span class="divider"></span>${ib('rotate', 'rotate', '旋转')}</div></div>`
+}
+function reviewTools() {
+  const hasLayout = c.docs.some((x) => x.profile) || (c.checks && c.checks.length)
+  const classic = c.docs.some((x) => x.kind !== '其他') || c.demo
+  const factCount = c.case_facts?.facts?.length || 0
+  return (
+    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : ''), 'outline') +
+    (hasLayout
+      ? btn(
+          'audit',
+          icon('search') + '材料核查' + (c.checks.length ? ' <em>' + c.checks.length + '</em>' : ''),
+          'outline',
+        )
+      : '') +
+    (c.reorg_diff ? btn('diff', '改前对比', 'outline') : '') +
+    (!c.demo ? btn('reorg', '重新整理', 'outline') : '') +
+    (classic
+      ? '<a class="outline" href="/classic#' + c.id + '">分析与文书 ' + icon('right', 15) + '</a>'
+      : '')
+  )
+}
+let factLinks = []
+let decisionTargets = []
+let factsTab = 'threads'
+let tlGroupBy = 'time'
+function renderTimelineView(deliv) {
+  const tl = deliv.timeline || { occurred: [], agreed: [], undated: [] }
+  const reg = (r) => {
+    const idx = factLinks.length
+    factLinks.push({ doc: r.d, item: r.item, page: r.page, regions: r.regions, sids: r.sids })
+    return idx
+  }
+  const renderRows = (title, items) => {
+    if (!items.length) return ''
+    return (
+      `<div class="f-thread"><h4>${esc(title)}</h4>` +
+      items
+        .map((fr) => {
+          const pills = (fr.recs || [])
+            .map((r) => btn('seefact:' + reg(r), esc(`${r.d} · 第${(r.page || 0) + 1}页`) + icon('loc', 12), 'anchor'))
+            .join('')
+          return `<div class="tl-row"><div class="tl-when">${esc(fr.date_display)}</div><div class="tl-main"><div class="f-top"><strong>${esc(fr.id)} · ${esc(fr.title)}</strong><div class="f-badges"><span class="f-tag ${fr.state === 'agr' ? 'agr' : ''}">${esc(fr.state_label)}</span><span class="f-tag">${esc(fr.type_label)}</span>${fr.stmt_only ? '<span class="f-tag warn">仅有单方陈述</span>' : ''}${fr.has_conflict ? '<span class="f-tag danger">含待核分歧</span>' : ''}</div></div><div class="tl-pills">${pills}</div></div></div>`
+        })
+        .join('') +
+      '</div>'
+    )
+  }
+  const switcher = `<div class="tl-switch">${[
+    ['time', '按时间主轴'],
+    ['type', '按事件类型泳道'],
+    ['doc', '按材料泳道'],
+  ]
+    .map(([k, lbl]) => btn('tlgroup:' + k, lbl, tlGroupBy === k ? 'solid tiny' : 'outline tiny'))
+    .join('')}</div>`
+  if (tlGroupBy === 'time') {
+    return (
+      switcher +
+      renderRows('已发生事实主轴', tl.occurred) +
+      renderRows('合同/文件约定条款（不作已发生事实）', tl.agreed) +
+      renderRows('未载明具体日期的事实', tl.undated)
+    )
+  }
+  const all = deliv.chronicle || []
+  const buckets = {}
+  for (const fr of all) {
+    const keys =
+      tlGroupBy === 'type'
+        ? [fr.type_label || fr.t]
+        : [...new Set((fr.recs || []).map((r) => `${r.d} · ${r.doc_title || r.d}`))]
+    for (const k of keys) (buckets[k] ||= []).push(fr)
+  }
+  return switcher + Object.entries(buckets).map(([k, list]) => renderRows(k, list)).join('')
+}
+function renderMatrixView(deliv) {
+  const mx = deliv.matrix || { cols: [], rows: [] }
+  if (!mx.rows.length) return '<p class="diff-summary">暂无可对照的事实矩阵。</p>'
+  const reg = (it) => {
+    const idx = factLinks.length
+    factLinks.push({ doc: it.d, item: it.item, page: it.page, regions: it.regions, sids: it.sids })
+    return idx
+  }
+  const head = mx.cols.map((col) => `<th title="${esc(col.title)}">${esc(col.id)}<br><small>${esc(col.title.slice(0, 8))}</small></th>`).join('')
+  const body = mx.rows
+    .map((row) => {
+      const tds = mx.cols
+        .map((col) => {
+          const list = row.cells[col.id] || []
+          if (!list.length) return '<td class="mx-empty">—</td>'
+          return (
+            '<td>' +
+            list
+              .map((it) => {
+                const bits = [it.date, it.amt != null ? Number(it.amt).toLocaleString() + '元' : '', it.nature].filter(Boolean).join(' · ')
+                return btn('seefact:' + reg(it), esc(bits || it.q.slice(0, 14)) + icon('loc', 11), 'anchor mx-btn')
+              })
+              .join('') +
+            '</td>'
+          )
+        })
+        .join('')
+      return `<tr class="${row.has_conflict ? 'mx-conflict' : ''}"><td><strong>${esc(row.fact_id)}</strong> ${esc(row.title)}<br><small>${esc(row.status_summary)}</small></td>${tds}</tr>`
+    })
+    .join('')
+  return `<div class="mx-wrap"><table class="mx-table"><thead><tr><th>事实</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`
+}
+function renderNarrativeView(deliv) {
+  const sec = (title, list) =>
+    list && list.length
+      ? `<div class="f-thread"><h4>${esc(title)}</h4><ul class="narr-list">${list.map((fr) => `<li>${esc(fr.narrative_line)}</li>`).join('')}</ul></div>`
+      : ''
+  const tl = deliv.timeline || {}
+  return (
+    `<small>以下正文与导出 Word / 离线看板 / Markdown 共用同一数据源；未决与过期分歧已显式披露，不替律师定性。</small>` +
+    sec('（一）已发生事实经过', tl.occurred) +
+    sec('（二）合同/文件约定条款（不作已发生事实）', tl.agreed) +
+    sec('（三）未载明具体日期的事实', tl.undated) +
+    `<div class="brain-actions" style="margin-top:14px">` +
+    `<a class="solid" href="/api/${c.id}/facts/export/docx">导出 Word (.docx)</a>` +
+    `<a class="outline" href="/api/${c.id}/facts/export/html">导出离线看板 (.html)</a>` +
+    `<a class="outline" href="/api/${c.id}/facts/export/md">导出 Markdown (.md)</a></div>`
+  )
+}
+function renderDecisionCards(dv) {
+  decisionTargets = (dv && dv.targets) || []
+  if (!decisionTargets.length) return ''
+  const prog = dv.progress || { total: 0, decided: 0, stale: 0, unmatched: 0 }
+  const cards = decisionTargets
+    .map((t, ti) => {
+      const dec = t.decision
+      let badge = '<span class="f-tag warn">待裁决</span>'
+      if (dec && dec.state === 'active') {
+        const lbl = dec.status === 'adopted' ? '已采信：' + dec.chosen_label : dec.status === 'dismissed' ? '已暂忽略' : '已确认核实'
+        badge = `<span class="f-tag ok">${esc(lbl)}</span>`
+      } else if (dec && dec.stale) {
+        badge = `<span class="f-tag danger">原件变动需复核</span>`
+      }
+      const optBtns = (t.options || [])
+        .map((o, oi) => {
+          const isChosen = dec && dec.state === 'active' && dec.status === 'adopted' && dec.chosen_option_sig === o.sig
+          const jumpIdx = factLinks.length
+          factLinks.push({ doc: o.doc, item: o.item, page: o.page, regions: o.regions, sids: o.sids })
+          return `<span class="dec-opt">${btn('seefact:' + jumpIdx, esc(o.label) + icon('loc', 12), 'anchor')}${
+            t.kind === 'date_conflict' || t.kind === 'amount_conflict'
+              ? btn('decide:' + ti + ':adopt:' + oi, isChosen ? '已采信' : '采信此项', isChosen ? 'solid tiny' : 'outline tiny')
+              : ''
+          }</span>`
+        })
+        .join('')
+      const ops =
+        dec && dec.state === 'active'
+          ? btn('decide:' + ti + ':revert:-1', '撤销裁决', 'text tiny')
+          : btn('decide:' + ti + ':confirm:-1', '确认已知晓', 'outline tiny') + btn('decide:' + ti + ':dismiss:-1', '暂忽略', 'text tiny')
+      return `<section class="finding dec-card ${dec && dec.state === 'active' ? 'done' : ''}"><div class="f-top"><h3>${esc(t.topic)}</h3>${badge}</div><p>${esc(t.text)}</p>${
+        dec && dec.stale ? `<small class="dec-warn">${esc(dec.stale_reason)}（原记录：${esc(dec.chosen_label || dec.status)}）</small>` : ''
+      }<div class="dec-opts">${optBtns}</div><div class="dec-ops">${ops}</div></section>`
+    })
+    .join('')
+  const unmatchedHtml = (dv.unmatched || []).length
+    ? `<div class="dec-warn">另有 ${dv.unmatched.length} 条历史裁决未在新精读结果中匹配（未自动归档，请核对是否漏提）。</div>`
+    : ''
+  return `<div class="f-thread"><h4>冲突与待核裁决（已裁决 ${prog.decided} / ${prog.total}${prog.stale ? ' · 需复核 ' + prog.stale : ''}）</h4>${unmatchedHtml}${cards}</div>`
+}
+function renderCaseFacts(cf) {
+  factLinks = []
+  const regLink = (t) => {
+    const idx = factLinks.length
+    factLinks.push(t)
+    return idx
+  }
+  const decHtml = renderDecisionCards(c.decision_view)
+  const byIdFact = Object.fromEntries((cf.facts || []).map((f) => [f.id, f]))
+  const used = new Set()
+  const renderFactCard = (f) => {
+    used.add(f.id)
+    const badges = [
+      `<span class="f-tag">${esc(f.type_label || f.t)}</span>`,
+      `<span class="f-tag ${f.state === 'agr' ? 'agr' : ''}">${esc(f.state_label || f.state)}</span>`,
+      f.stmt_only ? '<span class="f-tag warn">仅有单方陈述</span>' : '',
+    ].join('')
+    const recs = (f.recs || [])
+      .map((r) => {
+        const idx = regLink({
+          doc: r.d,
+          item: r.item,
+          page: r.page,
+          regions: r.regions,
+          sids: r.sids,
+          title: r.doc_title || r.d,
+        })
+        const meta = [r.d, `第${(r.page || 0) + 1}页`, r.s || r.raw, r.amt != null ? `${Number(r.amt).toLocaleString()}元` : '', r.nature]
+          .filter(Boolean)
+          .join(' · ')
+        return `<div class="f-rec">${btn('seefact:' + idx, esc(meta) + icon('loc', 13), 'anchor')}<small>“${esc(r.q)}”</small></div>`
+      })
+      .join('')
+    return `<section class="finding f-card"><div class="f-top"><h3>${esc(f.id)} · ${esc(f.title)}</h3><div class="f-badges">${badges}</div></div><div class="f-recs">${recs}</div></section>`
+  }
+  const threadHtml = (cf.threads || [])
+    .map((th) => {
+      const cards = (th.facts || []).map((id) => byIdFact[id]).filter(Boolean).map(renderFactCard).join('')
+      return cards ? `<div class="f-thread"><h4>${esc(th.title)}</h4>${cards}</div>` : ''
+    })
+    .join('')
+  const rest = (cf.facts || []).filter((f) => !used.has(f.id)).map(renderFactCard).join('')
+  const claimsHtml = (cf.claims || []).length
+    ? `<div class="f-thread"><h4>单方主张 / 诉请（不作事实）</h4>${cf.claims
+        .map((cl) => {
+          const idx = regLink({ doc: cl.d, item: cl.item, page: cl.page, regions: cl.regions, sids: cl.sids })
+          return `<div class="f-rec">${btn('seefact:' + idx, esc(cl.who + ' · ' + cl.title) + icon('loc', 13), 'anchor')}<small>“${esc(cl.q)}”</small></div>`
+        })
+        .join('')}</div>`
+    : ''
+  const st = cf.stats || {}
+  const deliv = c.facts_delivery
+  const tabBar = `<div class="f-tabs">${[
+    ['threads', '线索与裁决'],
+    ['timeline', '时间线'],
+    ['matrix', '对照矩阵'],
+    ['narrative', '事实经过与导出'],
+  ]
+    .map(([k, lbl]) => btn('facttab:' + k, lbl, factsTab === k ? 'solid tiny' : 'outline tiny'))
+    .join('')}</div>`
+  const scopeStr = deliv && deliv.scope_notes ? ' · ' + deliv.scope_notes.join('；') : ''
+  let bodyHtml = decHtml + threadHtml + (rest ? `<div class="f-thread"><h4>其余事实</h4>${rest}</div>` : '') + claimsHtml
+  if (deliv && factsTab === 'timeline') bodyHtml = renderTimelineView(deliv)
+  else if (deliv && factsTab === 'matrix') bodyHtml = renderMatrixView(deliv)
+  else if (deliv && factsTab === 'narrative') bodyHtml = renderNarrativeView(deliv)
+  return (
+    `<small>大脑来源：${esc(cf.engine || 'agent')} · 案由：${esc(cf.cause || '通用')} · 原图坐标回查 ${st.recs_total - (st.recs_rejected || 0)}/${st.recs_total || 0} 条${esc(scopeStr)}</small>` +
+    (cf.summary ? `<p class="diff-summary">${esc(cf.summary)}</p>` : '') +
+    tabBar +
+    bodyHtml
+  )
+}
+function brainModalHtml() {
+  return (
+    `<small>模式 A：本机负责原图 OCR 坐标回查、防幻觉验真与跨文档冲突计算；语义大脑可按需插拔，<strong>默认完全离线</strong>，仅在你主动点击时发起请求或导入。</small>` +
+    `<div class="brain-box"><h4>方式 1：接入自选强模型接口（OpenAI 兼容 / 本地 Ollama / DeepSeek / 千问等）</h4>` +
+    `<label>接口地址 Base URL<input id="llmUrl" placeholder="例如 http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1"></label>` +
+    `<label>模型名 Model<input id="llmModel" placeholder="例如 qwen3:14b / deepseek-chat / gpt-4.1"></label>` +
+    `<label>API Key <small>本机 Ollama 可留空，不落盘</small><input id="llmKey" type="password" placeholder="sk-..."></label>` +
+    `<div class="brain-actions">${btn('runbrain', '调用强模型精读（生成独立副本）', 'solid')}</div></div>` +
+    `<div class="brain-box"><h4>方式 2：导入 Agent / 外部生成的通用事实 JSON（零 API Key）</h4>` +
+    `<p><small>先导出本卷 OCR 数据包交给任意 Agent（如 Antigravity / Claude / Codex）按 <code>case-facts/1</code> 产出 JSON，粘贴到下方由本机逐字回查原图坐标：</small></p>` +
+    `<div class="brain-actions"><a class="outline" href="/api/${c.id}/packet" download="${esc(c.id)}_packet.json">下载本卷 OCR 数据包</a></div>` +
+    `<textarea id="factsJson" rows="6" placeholder='粘贴 {"cause":"...", "facts":[...]} JSON'></textarea>` +
+    `<div class="brain-actions">${btn('importfacts', '本机验真并生成精读副本', 'outline')}</div></div>`
+  )
+}
+function diffTable(diff) {
+  const rows = (diff.metrics || [])
+    .map(
+      (m) =>
+        `<tr><td>${esc(m.label)}</td><td class="num">${esc(m.before)}</td><td class="num">${esc(m.after)}</td><td class="num ${String(m.delta).startsWith('+') ? 'up' : String(m.delta).startsWith('-') ? 'down' : ''}">${esc(m.delta)}</td></tr>`,
+    )
+    .join('')
+  const changes = (diff.doc_changes || [])
+    .map(
+      (ch) =>
+        `<div class="diff-row">${btn('jumpdoc:' + ch.doc, esc(ch.doc) + ' · ' + esc(ch.filename), 'anchor')}<span>${esc(ch.summary)}</span></div>`,
+    )
+    .join('')
+  return (
+    `<small>对照原案：${esc(diff.source_name)}（v${diff.source_version}） · 模式：${diff.use_ai ? '含本地 AI（' + esc(diff.model_name) + '）' : '快速规则模式'} · 耗时 ${esc(diff.elapsed_sec)}s</small>` +
+    `<p class="diff-summary">${esc(diff.summary || '')}</p>` +
+    `<table class="diff-table"><thead><tr><th>核对指标</th><th>改前</th><th>改后</th><th>变化</th></tr></thead><tbody>${rows}</tbody></table>` +
+    (changes
+      ? `<h3 class="diff-head">单份材料变化（显示 ${diff.doc_changes.length} / 共 ${diff.doc_changes_total} 份，点击可跳转）</h3><div class="diff-list">${changes}</div>`
+      : '<p class="diff-summary">各份材料分类与提取条数与原案一致。</p>') +
+    (c.reprocessed_from
+      ? '<div class="diff-foot"><a href="#' +
+        c.reprocessed_from.id +
+        '" class="text">返回原案 · v' +
+        c.reprocessed_from.version +
+        '</a></div>'
+      : '')
+  )
+}
+function reviewList() {
+  return c.checks
+    .map(
+      (a, n) =>
+        '<section class="finding"><h3>' +
+        esc(a.topic) +
+        '</h3><p>' +
+        esc(a.text) +
+        '</p><div>' +
+        a.targets
+          .map((r, i) => btn('see:' + n + ':' + i, esc(r.title) + icon('loc', 13), 'anchor'))
+          .join('') +
+        '</div></section>',
+    )
+    .join('')
+}
+function jumpTarget(link) {
+  if (!link) return
+  const targetDoc = byId(link.doc)
+  if (!targetDoc) return
+  close()
+  select(targetDoc, link.page || 0)
+  const matchedItem = link.item ? item(link.item) : null
+  if (link.regions && link.regions.length) {
+    focus = matchedItem ? { ...matchedItem, regions: link.regions } : { page: link.page || 0, regions: link.regions }
+    if (matchedItem) expanded = !matchedItem.key
+  } else if (matchedItem) {
+    focus = matchedItem
+    expanded = !focus.key
+  }
+  draw()
+  $('.entry.on')?.scrollIntoView({ block: 'nearest' })
+}
+function jumpCheck(n, i) {
+  jumpTarget(c.checks[n]?.targets?.[i])
+}
+Object.assign(actions, {
+  audit: () => {
+    dialog(
+      '材料核查',
+      '<small>按本卷当前记载比对。点击材料名称，回看对应位置。</small>' +
+        (reviewList() || '<p>暂无可比对的关联项。</p>') +
+        (c.reprocessed_from
+          ? '<a href="#' +
+            c.reprocessed_from.id +
+            '" class="text">返回原案 · v' +
+            c.reprocessed_from.version +
+            '</a>'
+          : ''),
+    )
+    modal.classList.add('audit')
+  },
+  see: jumpCheck,
+  seefact: (idx) => jumpTarget(factLinks[+idx]),
+  facttab: (k) => {
+    factsTab = k
+    actions.facts()
+  },
+  tlgroup: (k) => {
+    tlGroupBy = k
+    actions.facts()
+  },
+  decide: async (ti, op, oi) => {
+    const t = decisionTargets[+ti]
+    if (!t) return
+    const opt = +oi >= 0 ? (t.options || [])[+oi] : null
+    const payload = {
+      target_key: t.target_key,
+      decision_id: t.decision?.decision_id || '',
+      op,
+      chosen_option_sig: opt ? opt.sig : '',
+      fingerprint: t.fingerprint,
+    }
+    c = await api(c.id + '/decision', JSON.stringify(payload))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.facts()
+    toast(op === 'revert' ? '已撤销裁决并记入审计流水' : '裁决已保存，重跑与补传后自动保留')
+  },
+  facts: () => {
+    if (c.case_facts && c.case_facts.facts && c.case_facts.facts.length) {
+      dialog(
+        '全案事实表（点击任意记载直达原图高亮）',
+        renderCaseFacts(c.case_facts),
+        `<a class="outline tiny" href="/api/${c.id}/facts/export/docx">导出 Word</a>` +
+          `<a class="outline tiny" href="/api/${c.id}/facts/export/html">离线看板</a>` +
+          btn('brain', '更换大脑 / 导入 JSON', 'outline tiny'),
+      )
+      modal.classList.add('audit', 'wide-modal')
+    } else {
+      actions.brain()
+    }
+  },
+  brain: () => {
+    dialog('全案精读 · 可插拔大脑（模式 A）', brainModalHtml())
+    modal.classList.add('audit')
+  },
+  runbrain: async () => {
+    const base_url = $('#llmUrl')?.value.trim()
+    const model = $('#llmModel')?.value.trim()
+    const api_key = $('#llmKey')?.value.trim()
+    if (!base_url || !model) return toast('请填写接口地址与模型名')
+    busy('正在调用自选模型精读并在本机逐字回查原图坐标')
+    try {
+      const result = await api(
+        c.id + '/facts',
+        JSON.stringify({ mode: 'api', base_url, model, api_key, create_copy: true }),
+      )
+      location.hash = result.id + '/facts'
+    } finally {
+      close()
+    }
+  },
+  importfacts: async () => {
+    const raw = $('#factsJson')?.value.trim()
+    if (!raw) return toast('请先粘贴通用事实 JSON')
+    busy('正在本机逐字回查 OCR 坐标并绑定原图')
+    try {
+      const result = await api(
+        c.id + '/facts',
+        JSON.stringify({ facts: raw, engine: 'manual-import', create_copy: true }),
+      )
+      location.hash = result.id + '/facts'
+    } finally {
+      close()
+    }
+  },
+  verify: (id) => save('verify', { id }),
+  reorg: () =>
+    dialog(
+      '重新整理案件',
+      '<p>使用当前最新识别与梳理规则生成独立副本，<strong>原案、人工核对记录与笔记完整保留</strong>，并自动生成改前后对比表。</p>' +
+        '<p><small>「含本地 AI」会跑完段落选重点与全量会话梳理（大卷约需 1–3 分钟）；「快速规则整理」仅跑版面分类与规则提取，几秒即可出对照结果。</small></p>',
+      btn('reorg_fast', '快速规则整理', 'outline') + btn('reorg_ai', '重新整理（含本地 AI）', 'solid'),
+    ),
+  reorg_ai: async () => {
+    busy('正在重新整理案件（含本地 AI）')
+    try {
+      const result = await api(c.id + '/reorganize', JSON.stringify({ use_ai: true }))
+      location.hash = result.id + '/diff'
+    } finally {
+      close()
+    }
+  },
+  reorg_fast: async () => {
+    busy('正在快速重新整理案件（规则模式）')
+    try {
+      const result = await api(c.id + '/reorganize', JSON.stringify({ use_ai: false }))
+      location.hash = result.id + '/diff'
+    } finally {
+      close()
+    }
+  },
+  diff: () => {
+    if (!c.reorg_diff) return toast('当前案卷暂无改前对比数据')
+    dialog('重新整理 · 改前后对比', diffTable(c.reorg_diff))
+    modal.classList.add('audit')
+  },
+  jumpdoc: (eid) => {
+    const target = byId(eid)
+    if (!target) return
+    close()
+    select(target, 0)
+    draw()
+  },
+  togglepins: () => {
+    const onPage = pageFactItems()
+    const autoPartial = onPage.length > 8 && onPage.some((x) => !x.isKey)
+    if (showFactPins === 'auto') showFactPins = autoPartial ? 'all' : 'off'
+    else if (showFactPins === 'all') showFactPins = 'off'
+    else showFactPins = 'auto'
+    const coords = [$('.paper')?.scrollLeft, $('.paper')?.scrollTop]
+    $('.viewer .strip').outerHTML = toolbar()
+    showPage(coords)
+  },
+  pickfact: (id) => {
+    const found = displayFacts().find((x) => x.it.id === id)
+    if (!found) return
+    const { it, isKey } = found
+    tab = 0
+    if (!isKey) expanded = true
+    focus = it
+    draw(true)
+    const el = $(`.entry[data-id="${CSS.escape(it.id)}"]`)
+    if (el) {
+      el.classList.add('on', 'flash')
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setTimeout(() => el.classList.remove('flash'), 900)
+    }
+  },
+  reread: () => actions.reorg(),
+  copyread: async () => actions.reorg_ai(),
+})
+function draw(keep = false) {
+  clearSelection()
+  const right = keep ? $('.body')?.scrollTop : 0,
+    dir = keep ? $('.directory')?.scrollTop : 0
+  const coords = keep ? [$('.paper')?.scrollLeft, $('.paper')?.scrollTop] : null
+  $('#top').innerHTML =
+    brand +
+    `<span class="divider"></span>${btn('cases', '全部案件', 'crumb')}<span class="sep">/</span><strong class="caseTitle truncate" title="${esc(c.display_name)}">${esc(c.display_name)}</strong>${c.demo ? '<em>模拟</em>' : ''}<div class="space"></div>
+ ${local}${btn('brief', icon('note') + '案情介绍', 'plain')}${reviewTools()}`
+  app.innerHTML = `<div class="desk">${side()}<section class="viewer">${toolbar()}<div class="paper"></div></section>
+ <section class="inspector"><nav>${['提取事实', '识别全文', '笔记'].map((s, i) => btn('tab:' + i, s + (i === 2 && d.marks.length ? `<sup>${d.marks.length}</sup>` : ''), tab === i ? 'selected' : '')).join('')}</nav>
+ ${[facts, ocr, notes][tab]()}</section></div>`
+  $('.directory').scrollTop = dir
+  $('.body').scrollTop = right
+  if (!keep) $('.file.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  showPage(coords)
+}
+const pos = (b) => `left:${b[0] * 100}%;top:${b[1] * 100}%;width:${b[2] * 100}%;height:${b[3] * 100}%`
+function showPage(coords = null) {
+  const paper = $('.paper')
+  selection = null
+  const factPinsHtml = pageFactBoxes()
+    .map(({ it, idx, isKey, box }) => {
+      const cls = [
+        'fact-box',
+        isKey ? 'is-key' : 'is-extra',
+        it.status === 'confirmed' ? 'is-ok' : it.status === 'doubtful' ? 'is-bad' : '',
+        box[1] < 0.035 ? 'tag-in' : '',
+        focus && focus.id === it.id ? 'on' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+      const prefix = it.status === 'confirmed' ? '✓ ' : it.status === 'doubtful' ? '? ' : ''
+      const tip = `${it.title}：${(it.text || '').slice(0, 80)}（点击右侧定位）`
+      return `<button type="button" data-do="pickfact:${esc(it.id)}" data-fid="${esc(it.id)}" class="${cls}" style="${pos(box)}" title="${esc(tip)}"><span class="fact-tag">${prefix}${idx} · ${esc((it.title || '事实').slice(0, 8))}</span></button>`
+    })
+    .join('')
+  paper.innerHTML = `<div class="frame"><div class="sheet" title="点击已标注事实可快速定位；拖动空白处可高亮、划线、批注">
+ <img alt="${esc(d.title)} 第 ${page + 1} 页" draggable="false" src="/api/${c.id}/page/${d.id}/${page}?v=${c.version}">
+ ${factPinsHtml}
+ ${d.marks
+   .filter((m) => m.page === page && m.box)
+   .map(
+     (m) =>
+       `<button type="button" data-do="mark:${m.id}" class="mark ${m.type}" style="${pos(m.box)}" title="${esc(m.text || m.quote || '查看标注')}"></button>`,
+   )
+   .join('')}
+ <div id="point"></div></div></div>
+ <div class="sourceBar">${sourceInfo()}</div>`
+  const img = $('.sheet img')
+  img.onload = () => {
+    if (!img.isConnected) return
+    fitPage()
+    if (coords) paper.scrollTo(...coords)
+    if (focus) point(!coords)
+  }
+  img.onerror = () => toast('原件预览加载失败，请检查文件是否完整')
+  $('.sheet').onpointerdown = begin
+}
+function sourceInfo() {
+  const [sid, n] = d.refs[page]
+  const src = c.sources.find((x) => x.id === sid)
+  return `<span>${esc(src.filename)} · 第 ${n + 1} 页</span><span>拖动框选可做批注</span>`
+}
+function fitPage() {
+  const img = $('.sheet img')
+  if (!img?.naturalWidth) return
+  const base = $('.paper').clientWidth - 36
+  const width = ['chat', 'bank', 'attendance'].includes(d.profile)
+    ? Math.min(base, Math.max(355, (($('.paper').clientHeight - 44) * img.naturalWidth) / img.naturalHeight))
+    : base
+  const w = (width * zoom) / 100
+  const ratio = img.naturalHeight / img.naturalWidth
+  const sw = rotation % 180 ? w / ratio : w,
+    sh = sw * ratio,
+    h = rotation % 180 ? sw : sh
+  $('.frame').style.cssText = `width:${w}px;height:${h}px`
+  $('.sheet').style.cssText =
+    `width:${sw}px;height:${sh}px;transform:translate(-50%,-50%) rotate(${rotation}deg)`
+}
+window.addEventListener('resize', fitPage)
+function point(scroll = true) {
+  const boxes = focus?.regions || focus?.boxes || [focus?.box].filter(Boolean)
+  $('#point').innerHTML = boxes.map((b) => '<i class="point" style="' + pos(b) + '"></i>').join('')
+  if (scroll && boxes.length) {
+    const rects = all('.point').map((el) => el.getBoundingClientRect()),
+      paper = $('.paper'),
+      v = paper.getBoundingClientRect()
+    const left = Math.min(...rects.map((r) => r.left)),
+      right = Math.max(...rects.map((r) => r.right))
+    const top = Math.min(...rects.map((r) => r.top)),
+      bottom = Math.max(...rects.map((r) => r.bottom))
+    if (top < v.top + 16 || bottom > v.bottom - 18 || left < v.left || right > v.right)
+      paper.scrollBy({
+        top: (top + bottom - v.top - v.bottom) / 2,
+        left: (left + right - v.left - v.right) / 2,
+        behavior: 'smooth',
+      })
+  }
+}
+function locate(x) {
+  focus = x
+  if (!x.box && !x.boxes?.length && tab !== 2) toast('此处仅有页码定位，请对照整页核对')
+  if (page !== x.page) {
+    page = x.page
+    rotation = pageRotation(d, page)
+    $('.viewer .strip').outerHTML = toolbar()
+    showPage()
+  } else point()
+  all('.entry,.lineText,.memo').forEach((el) => el.classList.toggle('on', el.dataset.id === x.id))
+  all('.fact-box').forEach((el) => el.classList.toggle('on', el.dataset.fid === x.id))
+  if (innerWidth <= 760) $('.viewer').scrollIntoView({ block: 'nearest' })
+}
+function turn(n) {
+  page = n
+  rotation = pageRotation(d, page)
+  focus = null
+  $('.viewer .strip').outerHTML = toolbar()
+  showPage()
+  if (tab === 1) {
+    all('.pageTitle')[page]?.scrollIntoView({ block: 'start' })
+    $('.inspector footer').outerHTML = ocrFooter()
+  }
+}
+function scale(n) {
+  zoom = n
+  $('.viewer .strip').outerHTML = toolbar()
+  fitPage()
+  point()
+}
+function begin(e) {
+  if (e.button !== 0 || e.target.closest('button')) return
+  clearSelection()
+  e.stopPropagation()
+  const sheet = $('.sheet'),
+    r = sheet.getBoundingClientRect()
+  function xy(ev) {
+    const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width))
+    const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height))
+    return [
+      [x, y],
+      [y, 1 - x],
+      [1 - x, 1 - y],
+      [1 - y, x],
+    ][rotation / 90]
+  }
+  const [x, y] = xy(e)
+  const rect = document.createElement('i')
+  rect.className = 'region'
+  sheet.append(rect)
+  sheet.setPointerCapture(e.pointerId)
+  function box(ev) {
+    const [a, b] = xy(ev)
+    return [Math.min(a, x), Math.min(b, y), Math.abs(a - x), Math.abs(b - y)]
+  }
+  sheet.onpointermove = (ev) => (rect.style.cssText = pos(box(ev)))
+  sheet.onpointercancel = () => {
+    rect.remove()
+    sheet.onpointermove = null
+    sheet.onpointerup = null
+  }
+  sheet.onpointerup = (ev) => {
+    sheet.onpointermove = null
+    sheet.onpointerup = null
+    let b = box(ev)
+    if (b[2] * sheet.clientWidth < 6 || b[3] * sheet.clientHeight < 4) {
+      const line = currentPage().find(
+        (s) =>
+          s.box && x >= s.box[0] && x <= s.box[0] + s.box[2] && y >= s.box[1] && y <= s.box[1] + s.box[3],
+      )
+      if (!line) {
+        rect.remove()
+        return
+      }
+      b = line.box
+    }
+    if (!rect.isConnected) return
+    rect.style.cssText = pos(b)
+    const quote = currentPage()
+      .filter(
+        ({ box: v }) =>
+          v && v[0] < b[0] + b[2] && v[0] + v[2] > b[0] && v[1] < b[1] + b[3] && v[1] + v[3] > b[1],
+      )
+      .map((s) => s.text)
+      .join('\n')
+    popup({ page, box: b, quote }, rect.getBoundingClientRect())
+  }
+}
+function clearSelection() {
+  $('.region')?.remove()
+  $('.popup')?.remove()
+  selection = null
+}
+function popup(sel, r) {
+  if (!r || (!r.width && !r.height && !r.left && !r.top)) return
+  $('.popup')?.remove()
+  selection = sel
+  document.body.insertAdjacentHTML(
+    'beforeend',
+    `<div class="popup">${btn('highlight', '高亮') + btn('underline', '划线') + btn('comment', '批注') + btn('add', '添加事实') + btn('copy', '复制', '', !sel.quote)}</div>`,
+  )
+  const pop = $('.popup')
+  const topBar = ($('#top')?.getBoundingClientRect().bottom || 56) + 6
+  const popH = pop.offsetHeight || 42
+  pop.style.left =
+    Math.max(6, Math.min(innerWidth - pop.offsetWidth - 6, r.left + (r.width - pop.offsetWidth) / 2)) + 'px'
+  pop.style.top =
+    (r.top - popH - 8 >= topBar
+      ? r.top - popH - 8
+      : Math.min(innerHeight - popH - 8, Math.max(topBar, r.bottom + 8))) + 'px'
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!e.target.closest('.popup,dialog') && !modal.open) clearSelection()
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !modal.open) clearSelection()
+})
+function manage(id) {
+  const x = byId(id)
+  dialog(
+    '整理材料',
+    `<label>材料名称<input id="title" maxlength="180" value="${esc(x.title)}"></label>
+ <label>所在分类<select id="category">${c.groups.map((g) => `<option ${g === x.category ? 'selected' : ''}>${g}</option>`).join('')}</select></label>
+ <div class="line">${btn('split:' + id, '拆分材料', 'outline', x.pages === 1)}${btn('merge:' + id, '合并材料', 'outline', c.docs.length === 1)}</div>
+ <p>${x.refs.map(([s, n], i) => `第 ${i + 1} 页 · ${esc(c.sources.find((v) => v.id === s).filename)} 第 ${n + 1} 页`).join('<br>')}</p>`,
+    btn('meta:' + id, '保存', 'solid'),
+  )
+}
+function sources() {
+  dialog(
+    '原始文件',
+    '<p>下载原始文件。拆分、合并和批注不会更改原件。</p>' +
+      c.sources
+        .map(
+          (s) =>
+            `<a class="original" download href="/api/${c.id}/original/${s.id}">${icon('doc')}${esc(s.filename)} <small>${s.pages} 页</small>${icon('loc')}</a>`,
+        )
+        .join(''),
+  )
+}
+Object.assign(actions, {
+  doc: (id) => {
+    select(byId(id))
+    draw()
+  },
+  group: (i) => {
+    const g = c.groups[i]
+    if (collapsed.has(g)) collapsed.delete(g)
+    else collapsed.add(g)
+    const y = $('.directory').scrollTop
+    $('aside').outerHTML = side()
+    $('.directory').scrollTop = y
+  },
+  prev: () => turn(page - 1),
+  next: () => turn(page + 1),
+  plus: () => scale(zoom + 25),
+  minus: () => scale(zoom - 25),
+  fit: () => scale(100),
+  rotate: () => {
+    rotation = (rotation + 90) % 360
+    scale(zoom)
+  },
+  tab: (n) => {
+    tab = +n
+    draw(true)
+    $('.body').scrollTop = 0
+    if (tab === 1) all('.pageTitle')[page]?.scrollIntoView({ block: 'start' })
+  },
+  manage,
+  sources,
+  meta: (id) =>
+    save('meta', { doc: id, title: $('#title').value, category: $('#category').value }, () => {
+      collapsed.delete(byId(id).category)
+      draw(true)
+    }),
+  split: (id) =>
+    dialog(
+      '拆分材料',
+      `<label>拆分位置<select id="at">${byId(id)
+        .refs.slice(1)
+        .map((_, i) => `<option value="${i + 1}">从第 ${i + 2} 页起拆为新材料</option>`)
+        .join('')}</select></label>
+ <label>新材料名称<input id="title" maxlength="180" value="${esc(byId(id).title)}（下）"></label><p>笔记随原页移动，两份材料需重新核对。</p>`,
+      btn('dosplit:' + id, '确认拆分', 'solid'),
+    ),
+  merge: (id) =>
+    dialog(
+      '合并材料',
+      `<label>追加到「${esc(byId(id).title)}」末尾的材料<select id="other">${ordered()
+        .filter((x) => x.id !== id)
+        .map((x) => `<option value="${x.id}">${esc(x.title)} · ${x.pages} 页</option>`)
+        .join('')}</select></label><p>保留两份原件及笔记，沿用第一份材料的分类，合并后需重新核对。</p>`,
+      btn('domerge:' + id, '确认合并', 'solid'),
+    ),
+  dosplit: (id) =>
+    save('split', { doc: id, title: $('#title').value, at: +$('#at').value }, () => {
+      select(byId(id))
+      draw()
+    }),
+  domerge: (id) =>
+    save('merge', { doc: id, other: $('#other').value }, () => {
+      select(byId(id))
+      draw()
+    }),
+  copy: async () => {
+    await navigator.clipboard.writeText(selection.quote)
+    clearSelection()
+    toast('已复制原文')
+  },
+})
+
+function entry(x, n) {
+  const alert = x.status === 'doubtful',
+    ok = x.status === 'confirmed'
+  return `<article class="entry ${focus?.id === x.id ? 'on' : ''}" data-id="${x.id}">
+ <div class="line"><span class="seq">${String(n + 1).padStart(2, '0')}</span><h3>${esc(x.title)}</h3>${alert ? '<em class="gold">待核实</em>' : ok ? icon('check', 15) : ''}
+ <div class="space"></div><div class="entryTools">${x.boxes ? ib('unpack:' + x.id, 'edit', '展开逐项修改') : ib('pin:' + x.id, 'star', x.key ? '移至其他事实' : '标为重点') + ib('flag:' + x.id, 'flag', alert ? '取消待核实' : '标为待核实') + ib('edit:' + x.id, 'edit', '修改事实') + ib('remove:' + x.id, 'trash', '删除事实')}</div></div>
+ <div class="sentence">${btn('locate:' + x.id, esc(x.text), 'prose')}</div>
+ ${x.verify ? '<div class="needs"><small>' + esc(x.verify) + '</small>' + (x.code === 'patient' ? btn('edit:' + x.id, '填写姓名', 'text') : btn('verify:' + x.id, '对照无误', 'text')) + '</div>' : x.edited ? '<small class="manual">人工修订</small> ' : ''}
+ ${x.recheck ? '<em class="gold">原文已改，请编辑核实</em>' : ''}
+ ${btn('locate:' + x.id, '第 ' + (x.page + 1) + ' 页' + icon('loc', 13), 'source')}
+ </article>`
+}
+// Narrative summaries use only passages from this page. Each passage remains editable.
+function paragraphs(items) {
+  const groups = [
+    [
+      '合同签订',
+      ['卖方', '买方', '签约日期'],
+      ([a, b, t]) => `合同载明，签约日期为${t}，卖方为${a}，买方为${b}。`,
+    ],
+    [
+      '标的与价款',
+      ['标的物', '含税单价', '合同总价'],
+      ([a, b, t]) => `合同约定的标的物为${a}，含税单价${b}，总价${t}。`,
+    ],
+    [
+      '发货记录',
+      ['发货人', '收货人', '送货日期'],
+      ([a, b, t]) => `${t}的送货单记载，发货人为${a}，收货人为${b}。`,
+    ],
+    [
+      '开票记录',
+      ['销售方', '购买方', '开票日期'],
+      ([a, b, t]) => `发票载明，开票日期为${t}，销售方为${a}，购买方为${b}。`,
+    ],
+    [
+      '转账双方',
+      ['付款人', '收款人', '转账日期'],
+      ([a, b, t]) => `${t}的转账回单列明，付款人为${a}，收款人为${b}。`,
+    ],
+    [
+      '退货记录',
+      ['退货方', '接收方', '退货日期'],
+      ([a, b, t]) => `退货单记载，退货日期为${t}，退货方为${a}，接收方为${b}。`,
+    ],
+  ]
+  const taken = new Set(),
+    out = []
+  for (const item of items) {
+    if (taken.has(item.id)) continue
+    const spec = groups.find(([, labels]) => labels.includes(item.title))
+    const subset = spec ? items.filter((x) => x.page === item.page && spec[1].includes(x.title)) : []
+    const list = spec?.[1].map((label) => subset.find((x) => x.title === label))
+    if (
+      subset.length !== 3 ||
+      !list.every((x) => x && x.text.startsWith(x.title + '为') && !x.recheck && x.status === item.status)
+    ) {
+      out.push(item)
+      continue
+    }
+    const id = 'group' + item.id
+    if (unpacked.has(id)) {
+      list.forEach((x) => taken.add(x.id))
+      out.push(...list)
+      continue
+    }
+    list.forEach((x) => taken.add(x.id))
+    out.push({
+      id,
+      title: spec[0],
+      page: item.page,
+      status: item.status,
+      boxes: list.map((x) => x.box).filter(Boolean),
+      text: spec[2](list.map((x) => x.text.slice(x.title.length + 1).replace(/。$/, ''))),
+    })
+  }
+  return out
+}
+function facts() {
+  const key = paragraphs(d.items.filter((i) => i.key)),
+    rest = d.items.filter((i) => !i.key)
+  const pendingOther = rest.filter((i) => i.status !== 'confirmed').length
+  const visible = d.items.filter((x) => expanded || x.key)
+  const pendingCount = visible.filter((i) => i.status === 'pending' && !i.verify).length
+  const unresolved = visible.filter((i) => i.verify || i.status === 'doubtful').length
+  const reviewRest = !expanded && pendingOther && !pendingCount
+  const next = c.docs.some((x) => x !== d && !done(x))
+  const label =
+    unresolved && !pendingCount && !reviewRest
+      ? next
+        ? '保留待核项，查看下一份'
+        : '仍有待核项'
+      : reviewRest
+        ? '查看其余 ' + pendingOther + ' 条待核事实'
+        : done(d)
+          ? next
+            ? '查看下一份'
+            : '本份已核对'
+          : !expanded && pendingOther
+            ? next
+              ? '确认重点并查看下一份'
+              : '确认重点并查看其他事实'
+            : next
+              ? '确认并查看下一份'
+              : '确认本份材料'
+  return `<div class="body facts">${d.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join('')}
+ <div class="bar heading"><h2>重点事实 <small>${key.length}</small></h2>${btn('add', icon('plus', 15) + '补充事实', 'text')}</div>
+ ${key.map(entry).join('') || '<p>暂无重点事实，可在原件上框选补充。</p>'}
+ ${rest.length ? btn('expand', icon(expanded ? 'down' : 'right', 15) + '其他事实 ' + rest.length + `<span class="space"></span><small>${pendingOther ? pendingOther + ' 条待核对' : '已核对'}</small>`, 'fold') : ''}
+ ${expanded ? rest.map((x, i) => entry(x, key.length + i)).join('') : ''}
+ <small class="engine">${d.second_pass ? '双引擎识别 · ' : ''}${d.reader === 'qwen' ? '本机 Qwen 辅助选取重点' : d.profile ? '按版面整理' : '本机规则提取'} · 请以原件为准</small></div>
+ <footer>${unresolved ? '<small>' + unresolved + ' 条需单独核实，批量确认将跳过</small>' : !expanded && pendingOther ? `<small>折叠的 ${pendingOther} 条仍待核对</small>` : d.doubtful ? '<small>标记为待核实的事实会保留</small>' : ''}
+ ${btn(reviewRest ? 'expand' : 'confirm', icon('check') + label, done(d) ? 'outline wide' : 'solid wide', (done(d) || Boolean(unresolved && !pendingCount && !reviewRest)) && !next)}</footer>`
+}
+function edit(id) {
+  const x = item(id),
+    r = field(x)
+  locate(x)
+  const box = all('.entry').find((el) => el.dataset.id === id)
+  box.classList.add('editing')
+  box.querySelector('.sentence').innerHTML = `<div class="inline">
+ ${
+   r
+     ? `<input id="value" aria-label="${esc(x.title)}" maxlength="180" value="${esc(r.value)}">`
+     : `<input id="label" maxlength="80" aria-label="标题" value="${esc(x.title)}"><textarea id="value" rows="3" maxlength="4000" aria-label="事实内容" placeholder="对照原件填写，无法核实可取消">${x.code === 'patient' && x.verify ? '' : esc(x.text)}</textarea>`
+ }
+ <div class="line">${btn('cancel', '取消') + btn('saveitem:' + id, '保存', 'solid')}</div></div>`
+  $('#value').focus()
+}
+async function confirmFacts() {
+  const ids = d.items.filter((x) => expanded || x.key).map((x) => x.id)
+  const count = d.items.filter((x) => !ids.includes(x.id) && x.status !== 'confirmed').length
+  await save('confirm', { ids }, () => {
+    const held = d.items.filter((x) => x.verify || x.status === 'doubtful').length
+    const docs = ordered(),
+      k = docs.indexOf(d)
+    const rest = [...docs.slice(k + 1), ...docs.slice(0, k)]
+    const next =
+      rest.find((x) => !done(x) && x.items.some((i) => i.status === 'pending' && i.key)) ||
+      rest.find((x) => !done(x))
+    if (next) select(next)
+    else expanded = !!count || d.doubtful
+    draw()
+    toast(
+      held
+        ? '已保留 ' + held + ' 条待核项目'
+        : count
+          ? '已确认重点，另有 ' + count + ' 条仍待核对'
+          : c.docs.every(done)
+            ? '全部材料已核对'
+            : '已保存核对结果',
+    )
+  })
+}
+function ocrFooter() {
+  return `<footer>${btn('saveocr', icon('check') + (d.ocr_ok.includes(page) ? '本页文字已核对' : '确认第 ' + (page + 1) + ' 页文字'), 'solid wide')}</footer>`
+}
+function ocr() {
+  return `<div class="body ocr">${d.second_pass ? '<small class="double">Apple Vision 与 PaddleOCR 已在本机复读。分歧处请对照原图。</small>' : ''}<div class="search">${icon('search', 16)}<input type="search" id="q" placeholder="搜索本份材料" aria-label="搜索本份材料"></div>
+ ${d.refs
+   .map((_, i) => {
+     const lines = d.spans.filter((s) => s.page === i)
+     return `<div class="pageTitle">第 ${i + 1} 页 ${d.ocr_ok.includes(i) ? ' · 已核对' : ''}</div>
+ ${lines.map((s) => `<div class="lineText" data-id="${s.id}"><div class="textWrap">${btn('line:' + s.id, esc(s.text || '（空行）'), 'prose')}${s.vision_text || s.alternative ? '<details><summary>查看两次识别</summary>Vision · ' + esc(s.vision_text || s.original || s.text) + '<br>Paddle · ' + esc(s.vision_text ? s.original || s.text : s.alternative) + '</details>' : ''}</div>${ib('correct:' + s.id, 'edit', '修订文字')}</div>`).join('') || btn('blank:' + i, '补录本页文字', 'outline')}`
+   })
+   .join('')}<p id="noresult" hidden>未找到匹配文字</p></div>${ocrFooter()}`
+}
+function markCard(x, m) {
+  const type = { highlight: '高亮', underline: '划线', comment: '原文批注', note: '自由笔记' }[m.type]
+  return `<article class="memo" data-id="${m.id}"><div class="bar"><h3>${icon('note', 16)}${type}</h3>
+ <div>${ib('editmark:' + m.id, 'edit', '编辑笔记') + ib('delmark:' + m.id, 'trash', '删除笔记')}</div></div>
+ ${m.quote ? `<blockquote>${esc(m.quote)}</blockquote>` : ''}${m.text ? `<p>${esc(m.text)}</p>` : ''}
+ ${btn('goto:' + x.id + ':' + m.id, esc(x.title) + ' · 第 ' + (m.page + 1) + ' 页 ' + icon('loc', 14), 'source')}</article>`
+}
+function notes() {
+  const marks = (allNotes ? ordered() : [d])
+    .flatMap((x) => x.marks.map((m) => [x, m]))
+    .sort((a, b) => b[1].at.localeCompare(a[1].at))
+  return `<div class="body"><div class="line noteScope">${btn('scope:0', '当前材料', allNotes ? '' : 'picked') + btn('scope:1', '全部笔记', allNotes ? 'picked' : '')}</div>
+ ${btn('note', icon('plus') + '记录阅卷想法', 'outline wide')}
+ ${marks.map(([x, m]) => markCard(x, m)).join('') || `<div class="empty">${icon('note', 34)}<h3>还没有笔记</h3><p>在原件上拖动框选，添加高亮、划线或批注。<br>也可以直接记录阅卷想法。</p></div>`}</div>`
+}
+function compose(kind, m) {
+  const a = m || selection || { page, box: null, quote: '' }
+  pending = { ...a, type: kind }
+  const fact = kind === 'fact'
+  dialog(
+    fact ? '补充事实' : m ? '编辑笔记' : kind === 'comment' ? '添加批注' : '记录阅卷想法',
+    `<small>${esc(m ? c.docs.find((x) => x.marks.includes(m)).title : d.title)} · 第 ${a.page + 1} 页</small>
+ ${a.quote && !fact ? `<blockquote>${esc(a.quote)}</blockquote>` : ''}
+ ${fact ? '<input id="name" maxlength="80" placeholder="事实标题（选填）">' : ''}
+ <textarea id="memo" rows="5" maxlength="${fact ? 4000 : 10000}" placeholder="${fact ? '记录材料中记载的事实' : '写下你的想法…'}">${esc(m?.text ?? (fact ? a.quote : ''))}</textarea>`,
+    btn('savememo', '保存', 'solid'),
+  )
+  $('#memo').focus()
+}
+async function storeMark(data) {
+  const doc = data.id ? c.docs.find((x) => x.marks.some((m) => m.id === data.id)) : d
+  await save('mark', { ...data, doc: doc.id }, () => {
+    clearSelection()
+    if (data.type === 'comment' || data.type === 'note') tab = 2
+    focus = null
+    draw(true)
+    toast(data.remove ? '已删除笔记' : '已保存到笔记')
+  })
+}
+Object.assign(actions, {
+  locate: (id) => locate(item(id) || paragraphs(d.items.filter((i) => i.key)).find((x) => x.id === id)),
+  unpack: (id) => {
+    unpacked.add(id)
+    focus = null
+    draw(true)
+    toast('已展开，可逐项核对或修改')
+  },
+  edit,
+  cancel: () => draw(true),
+  saveitem: (id) =>
+    save('edit', { id, value: $('#value').value, text: $('#value').value, title: $('#label')?.value }),
+  flag: (id) => save('flag', { id }),
+  pin: (id) => save('pin', { id }),
+  remove: (id) => {
+    if (confirm('删除这条提取事实？关联的记载也会撤回，原件不变。')) return save('remove', { id })
+  },
+  expand: () => {
+    expanded = !expanded
+    draw(true)
+    if (expanded)
+      $('.body').scrollTop +=
+        $('.fold').getBoundingClientRect().top - $('.body').getBoundingClientRect().top - 10
+  },
+  confirm: confirmFacts,
+  line: (id) => {
+    const s = d.spans.find((x) => x.id === id)
+    locate(s)
+    $('.inspector footer').outerHTML = ocrFooter()
+  },
+  correct: (id) => {
+    actions.line(id)
+    const s = d.spans.find((x) => x.id === id),
+      el = all('.lineText').find((x) => x.dataset.id === id)
+    el.innerHTML = `<div class="inline"><textarea id="correction" rows="3" maxlength="6000">${esc(s.text)}</textarea>
+  <div class="line">${btn('cancel', '取消') + btn('fix:' + id, '保存修订', 'solid')}</div></div>`
+    $('#correction').focus()
+  },
+  blank: (n) => {
+    turn(+n)
+    dialog(
+      '补录文字',
+      '<textarea id="correction" rows="6" maxlength="6000"></textarea>',
+      btn('fix', '保存修订', 'solid'),
+    )
+  },
+  fix: (id) =>
+    save('ocr', id ? { lines: { [id]: $('#correction').value } } : { new: $('#correction').value }),
+  saveocr: () =>
+    save('ocr', { confirm: true }, () => {
+      draw(true)
+      toast('本页文字已核对')
+    }),
+  scope: (i) => {
+    allNotes = !!+i
+    draw(true)
+  },
+  note: () => compose('note'),
+  add: () => compose('fact'),
+  comment: () => compose('comment'),
+  underline: () => storeMark({ ...selection, type: 'underline' }),
+  highlight: () => storeMark({ ...selection, type: 'highlight' }),
+  editmark: (id) => compose(findMark(id).type, findMark(id)),
+  mark: (id) => {
+    if (tab !== 2) {
+      tab = 2
+      draw(true)
+    }
+    const mark = findMark(id)
+    locate(mark)
+    $('.memo.on')?.scrollIntoView({ block: 'nearest' })
+  },
+  delmark: (id) => {
+    if (confirm('同时删除这条笔记和原件上的标记？')) return storeMark({ id, remove: true })
+  },
+  goto: (id, mid) => {
+    if (d.id !== id) {
+      select(byId(id))
+      tab = 2
+      allNotes = true
+      draw()
+    }
+    locate(findMark(mid))
+    $('.memo.on')?.scrollIntoView({ block: 'nearest' })
+  },
+  savememo: () => {
+    const text = $('#memo').value
+    if (pending.type === 'fact')
+      return save('add', { ...pending, text, title: $('#name').value }, () => {
+        clearSelection()
+        tab = 0
+        draw()
+        $('.entry:last-of-type')?.scrollIntoView({ block: 'nearest' })
+      })
+    return storeMark({ ...pending, text })
+  },
+})
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'q') return
+  let count = 0
+  for (const el of all('.lineText')) {
+    el.hidden = !el.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase())
+    if (!el.hidden) count++
+  }
+  $('#noresult').hidden = !!count
+})
+document.addEventListener('mouseup', (e) => {
+  const el = e.target.closest('.lineText')
+  if (!el || !e.target.closest('.prose')) return
+  const sel = window.getSelection()
+  if (!sel || !sel.rangeCount || !sel.toString().trim()) return
+  const rect = sel.getRangeAt(0).getBoundingClientRect()
+  if (!rect.width && !rect.height) return
+  const s = d.spans.find((x) => x.id === el.dataset.id)
+  if (!s) return
+  locate(s)
+  popup({ page, box: s.box, quote: sel.toString().slice(0, 6000) }, rect)
+})
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-do]')
+  if (!b || submitting) return
+  const [action, ...args] = b.dataset.do.split(':')
+  if (action === 'line' && selection) return
+  if ($('.inline') && !['saveitem', 'fix', 'cancel', 'plus', 'minus', 'fit', 'rotate'].includes(action)) {
+    if (!confirm('放弃本次未保存的修改？')) return
+    draw(true)
+  }
+  submitting = true
+  try {
+    await actions[action](...args)
+  } catch (err) {
+    toast(err.message)
+  } finally {
+    submitting = false
+  }
+})
+window.onhashchange = () => route().catch((e) => toast(e.message))
+window.onbeforeunload = (e) => {
+  if ($('.inline') || files.length || $('#memo')) {
+    e.preventDefault()
+    e.returnValue = true
+  }
+}
+route().catch((e) => {
+  toast(e.message)
+  location.hash = 'cases'
+})

@@ -1,0 +1,25 @@
+# 严禁提交真实案卷资料、本地模型权重、虚拟环境与密钥
+data/
+**/data/
+.models/
+.venv/
+.venv-ai/
+.venv-ocr/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+
+# 本机编译产物、日志、临时文件与导出的真实数据
+vision
+*.log
+*.tmp
+*.bak
+.DS_Store
+.env
+.env.*
+packet*.json
+facts*.json
+*bench*.json
+*ab*.json
+*.zip
