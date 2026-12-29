@@ -75,14 +75,97 @@ function toast(t) {
     el.textContent = ''
   }, 4500)
 }
-function close() {
+let activeModal = null
+let evEditBaseline = null // { gid, title, form, purpose, note }
+let lastEvEditFocus = null // { id, start, end }
+let lastHash = location.hash
+
+function readEvEditValues() {
+  if (!editingEvDoc || !$('#evTitle')) return null
+  return {
+    gid: editingEvDoc,
+    title: $('#evTitle')?.value ?? '',
+    form: $('#evForm')?.value ?? '',
+    purpose: $('#evPurpose')?.value ?? '',
+    note: $('#evNote')?.value ?? '',
+  }
+}
+function captureEvEditBaseline() {
+  const cur = readEvEditValues()
+  evEditBaseline = cur ? { ...cur } : null
+}
+function clearEvEditTracking() {
+  evEditBaseline = null
+  lastEvEditFocus = null
+}
+function clearEvEditState() {
+  editingEvDoc = ''
+  clearEvEditTracking()
+}
+function isEvEditDirty() {
+  if (!modal.open || !editingEvDoc || !evEditBaseline || evEditBaseline.gid !== editingEvDoc) return false
+  const cur = readEvEditValues()
+  if (!cur) return false
+  return (
+    cur.title !== evEditBaseline.title ||
+    cur.form !== evEditBaseline.form ||
+    cur.purpose !== evEditBaseline.purpose ||
+    cur.note !== evEditBaseline.note
+  )
+}
+function confirmDiscardEvEdit() {
+  return confirm('当前证据组有未保存的修订，确定放弃修改并继续吗？')
+}
+function recordEvFocus(el) {
+  if (!el || !['evTitle', 'evForm', 'evPurpose', 'evNote'].includes(el.id)) return
+  lastEvEditFocus = {
+    id: el.id,
+    start: typeof el.selectionStart === 'number' ? el.selectionStart : null,
+    end: typeof el.selectionEnd === 'number' ? el.selectionEnd : null,
+  }
+}
+function restoreEvEditFocus(fallbackEl, scrollTop) {
+  if (typeof scrollTop === 'number') modal.scrollTop = scrollTop
+  const target =
+    (lastEvEditFocus?.id && $('#' + lastEvEditFocus.id)) ||
+    (fallbackEl &&
+    modal.contains(fallbackEl) &&
+    ['evTitle', 'evForm', 'evPurpose', 'evNote'].includes(fallbackEl.id)
+      ? fallbackEl
+      : null) ||
+    $('#evPurpose') ||
+    $('#evTitle')
+  if (target) {
+    try {
+      target.focus({ preventScroll: true })
+    } catch {
+      target.focus()
+    }
+    if (
+      lastEvEditFocus &&
+      lastEvEditFocus.id === target.id &&
+      lastEvEditFocus.start !== null &&
+      typeof target.setSelectionRange === 'function'
+    ) {
+      try {
+        target.setSelectionRange(lastEvEditFocus.start, lastEvEditFocus.end ?? lastEvEditFocus.start)
+      } catch {}
+    }
+  }
+  if (typeof scrollTop === 'number') modal.scrollTop = scrollTop
+}
+
+function close(resetEdit = true) {
   document.body.append($('#toast'))
   modal.classList.remove('audit', 'wide-modal', 'issues-modal')
   modal.close()
   modal.innerHTML = ''
+  activeModal = null
+  if (resetEdit) clearEvEditState()
 }
-function dialog(title, content, footer = '') {
-  close()
+function dialog(title, content, footer = '', kind = 'generic') {
+  close(kind !== 'deliverables')
+  activeModal = { kind }
   modal.innerHTML = `<div class="bar"><h2>${title}</h2>${ib('close', 'close', '关闭')}</div>${content}${footer ? `<footer>${footer}</footer>` : ''}`
   modal.showModal()
 }
@@ -92,9 +175,28 @@ function busy(t) {
   modal.showModal()
 }
 modal.oncancel = (e) => {
-  if ($('.spin')) e.preventDefault()
-  else close()
+  if ($('.spin')) {
+    e.preventDefault()
+    return
+  }
+  if (isEvEditDirty()) {
+    e.preventDefault()
+    const activeEl = document.activeElement
+    const scrollTop = modal.scrollTop
+    if (confirmDiscardEvEdit()) {
+      clearEvEditState()
+      close()
+    } else {
+      restoreEvEditFocus(activeEl, scrollTop)
+    }
+    return
+  }
+  close()
 }
+modal.addEventListener('focusin', (e) => recordEvFocus(e.target))
+modal.addEventListener('input', (e) => recordEvFocus(e.target))
+modal.addEventListener('keyup', (e) => recordEvFocus(e.target))
+modal.addEventListener('mouseup', (e) => recordEvFocus(e.target))
 async function api(path, data, version) {
   const options = data
     ? {
@@ -105,7 +207,12 @@ async function api(path, data, version) {
     : {}
   if (typeof data === 'string') options.headers['Content-Type'] = 'application/json'
   const res = await fetch('/api/' + path, options)
-  if (!res.ok) throw Error((await res.json().catch(() => ({}))).error || '操作失败，请刷新页面后重试')
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    const err = new Error(body.error || '操作失败，请刷新页面后重试')
+    err.status = res.status
+    throw err
+  }
   return res.json()
 }
 async function save(op, data = {}, after) {
@@ -124,7 +231,9 @@ function formFields() {
 }
 const caseFields = () => ({ name: $('#caseName').value, brief: $('#brief').value })
 function header() {
-  $('#top').innerHTML =
+  const top = $('#top')
+  top.classList.remove('case-top')
+  top.innerHTML =
     brand +
     `<span class="divider"></span><span class="subtitle">律师办案助手</span><div class="space"></div>${local}`
 }
@@ -350,7 +459,10 @@ async function start(mode) {
     c = await api('import', data)
     files = []
     close()
-    if (location.hash !== '#' + c.id) history.pushState(null, '', '#' + c.id)
+    if (location.hash !== '#' + c.id) {
+      history.pushState(null, '', '#' + c.id)
+      lastHash = location.hash
+    }
     select(c.docs[old])
     draw()
     if (c.errors.length) dialog('部分文件未导入', c.errors.map((e) => `<p>${esc(e)}</p>`).join(''))
@@ -382,6 +494,14 @@ async function route() {
   d = null
   collapsed.clear()
   const [id, startAt] = location.hash.slice(1).split('/')
+  if (issueCaseId !== id) {
+    issueCaseId = id
+    issueTab = 'table'
+    issueFilter = covLayerFilter = 'all'
+    issueData = null
+    issueRefStore = []
+    issuePreview = emptyIssuePreview()
+  }
   if (id === 'cases') return cases()
   if (!/^[\da-f]{32}$/.test(id)) return create()
   header()
@@ -395,7 +515,7 @@ async function route() {
   if (startAt === 'deliverables') actions.deliverables()
 }
 Object.assign(actions, {
-  close,
+  close: () => close(true),
   create: () => (location.hash = 'new'),
   cases: () => (location.hash = 'cases'),
   demo: () => start('demo'),
@@ -550,12 +670,19 @@ function pinLabel() {
         : `事实标注: 全部(${shown})`
   return btn('togglepins', txt, showFactPins === 'off' ? 'plain tiny' : 'outline tiny', false, '点击切换：重点标注 / 全部标注 / 隐藏')
 }
-function toolbar() {
-  return `<div class="strip bar"><strong class="truncate">${esc(d.title)}</strong>
- <div class="line pager">${ib('prev', 'left', '上一页', page === 0)}<span>${page + 1} / ${d.pages}</span>${ib('next', 'right', '下一页', page === d.pages - 1)}</div>
- <div class="line scale">${pinLabel()}${pinLabel() ? '<span class="divider"></span>' : ''}${ib('minus', 'minus', '缩小', zoom <= 50)}${btn('fit', zoom + '%', 'percent', false, '适应宽度')}${ib('plus', 'plus', '放大', zoom >= 300)}<span class="divider"></span>${ib('rotate', 'rotate', '旋转')}</div></div>`
+const NATURE_LABELS = {
+  occ: '客观记载',
+  agr: '约定',
+  est: '试算推定',
+  stmt_only: '单方陈述',
 }
-function reviewTools() {
+function toolbar() {
+  const pin = pinLabel()
+  return `<div class="strip bar"><strong class="truncate" title="${esc(d.title)}">${esc(d.title)}</strong>
+ <div class="line pager">${ib('prev', 'left', '上一页', page === 0)}<span>${page + 1} / ${d.pages}</span>${ib('next', 'right', '下一页', page === d.pages - 1)}</div>
+ <div class="line scale">${pin}${pin ? '<span class="divider"></span>' : ''}${ib('minus', 'minus', '缩小', zoom <= 50)}${btn('fit', zoom + '%', 'percent', false, '适应宽度')}${ib('plus', 'plus', '放大', zoom >= 300)}<span class="divider"></span>${ib('rotate', 'rotate', '旋转')}</div></div>`
+}
+function reviewToolsParts() {
   const hasLayout = c.docs.some((x) => x.profile) || (c.checks && c.checks.length)
   const classic = c.docs.some((x) => x.kind !== '其他') || c.demo
   const factCount = c.case_facts?.facts?.length || 0
@@ -570,10 +697,12 @@ function reviewTools() {
   const draftStale = c.deliverables?.export_status?.draft?.is_stale
     ? '<em class="stale-dot" title="起诉状初稿导出后已有变动，请重新导出">旧稿过期</em>'
     : ''
-  return (
+  const primary =
     btn('issues', '争点核验' + (issueBadge ? ' <em>' + issueBadge + '</em>' : '') + draftStale, 'outline') +
     btn('deliverables', '证据目录' + (delivCount ? ' <em>' + delivCount + '</em>' : '') + delivStale, 'outline') +
-    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline') +
+    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline')
+  const secondary =
+    btn('brief', icon('note') + '案情介绍', 'plain') +
     (hasLayout
       ? btn(
           'audit',
@@ -586,7 +715,27 @@ function reviewTools() {
     (classic
       ? '<a class="outline" href="/classic#' + c.id + '">旧版演示 ' + icon('right', 15) + '</a>'
       : '')
-  )
+  const moreBadge = hasLayout && c.checks.length ? c.checks.length : 0
+  return { primary, secondary, moreBadge }
+}
+function renderTopBar() {
+  if (!c) return
+  const top = $('#top')
+  top.classList.add('case-top')
+  const { primary, secondary, moreBadge } = reviewToolsParts()
+  top.innerHTML = `<div class="top-ident">${brand}<span class="divider top-crumb-part"></span>${btn(
+    'cases',
+    '全部案件',
+    'crumb top-crumb-part',
+  )}<span class="sep top-crumb-part">/</span><strong class="caseTitle truncate" title="${esc(
+    c.display_name,
+  )}">${esc(c.display_name)}</strong>${c.demo ? '<em class="demo-tag">模拟</em>' : ''}</div><div class="space top-spacer"></div>${local}<div class="top-primary">${primary}</div><div class="top-secondary">${secondary}</div><details class="top-more"><summary class="outline" aria-label="更多操作">更多${
+    moreBadge ? ' <em>' + moreBadge + '</em>' : ''
+  }${icon('down', 14)}</summary><div class="top-more-menu">${btn(
+    'cases',
+    icon('folder', 15) + '全部案件',
+    'plain top-more-cases',
+  )}${secondary}</div></details>`
 }
 let factLinks = []
 let decisionTargets = []
@@ -1059,7 +1208,7 @@ function renderCaseFacts(cf) {
   else if (deliv && factsTab === 'matrix') bodyHtml = renderMatrixView(deliv)
   else if (deliv && factsTab === 'narrative') bodyHtml = renderNarrativeView(deliv)
   return (
-    `<small>大脑来源：${esc(cf.engine || 'agent')} · 案由：${esc(cf.cause || '通用')} · 原图坐标回查 ${st.recs_total - (st.recs_rejected || 0)}/${st.recs_total || 0} 条${esc(scopeStr)}</small>` +
+    `<small>整理来源：${esc(cf.engine || 'agent')} · 案由：${esc(cf.cause || '通用')} · 原图坐标回查 ${st.recs_total - (st.recs_rejected || 0)}/${st.recs_total || 0} 条${esc(scopeStr)}</small>` +
     (cf.summary ? `<p class="diff-summary">${esc(cf.summary)}</p>` : '') +
     tabBar +
     bodyHtml
@@ -1067,17 +1216,17 @@ function renderCaseFacts(cf) {
 }
 function brainModalHtml() {
   return (
-    `<small>模式 A：本机负责原图 OCR 坐标回查、防幻觉验真与跨文档冲突计算；语义大脑可按需插拔，<strong>默认完全离线</strong>，仅在你主动点击时发起请求或导入。</small>` +
-    `<div class="brain-box"><h4>方式 1：接入自选强模型接口（OpenAI 兼容 / 本地 Ollama / DeepSeek / 千问等）</h4>` +
+    `<small>${c.case_facts?.facts?.length ? '' : '当前还没有全案事实。'}日常阅卷、检索与摘录可在本机离线完成。任选下方一种方式生成精读副本，原案和笔记会保留。</small>` +
+    `<div class="brain-box"><h4>方式一　使用自选模型接口生成</h4>` +
     `<label>接口地址 Base URL<input id="llmUrl" placeholder="例如 http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1"></label>` +
     `<label>模型名 Model<input id="llmModel" placeholder="例如 qwen3:14b / deepseek-chat / gpt-4.1"></label>` +
     `<label>API Key <small>本机 Ollama 可留空，不落盘</small><input id="llmKey" type="password" placeholder="sk-..."></label>` +
-    `<div class="brain-actions">${btn('runbrain', '调用强模型精读（生成独立副本）', 'solid')}</div></div>` +
-    `<div class="brain-box"><h4>方式 2：导入 Agent / 外部生成的通用事实 JSON（零 API Key）</h4>` +
-    `<p><small>先导出本卷 OCR 数据包交给任意 Agent（如 Antigravity / Claude / Codex）按 <code>case-facts/1</code> 产出 JSON，粘贴到下方由本机逐字回查原图坐标：</small></p>` +
+    `<p><small>点击生成会将案卷内容发送至所填接口。真实案卷请只用本机离线模型。</small></p><div class="brain-actions">${btn('runbrain', '调用模型生成精读副本', 'solid')}</div></div>` +
+    `<div class="brain-box"><h4>方式二　手工导入事实 JSON</h4>` +
+    `<p><small>请粘贴符合 <code>case-facts/1</code> 格式的 JSON，由本机核对原文和坐标。下载 OCR 包仅保存到本机，包内可能含敏感案卷内容。请勿向外部模型提供真实案卷。</small></p>` +
     `<div class="brain-actions"><a class="outline" href="/api/${c.id}/packet" download="${esc(c.id)}_packet.json">下载本卷 OCR 数据包</a></div>` +
     `<textarea id="factsJson" rows="6" placeholder='粘贴 {"cause":"...", "facts":[...]} JSON'></textarea>` +
-    `<div class="brain-actions">${btn('importfacts', '本机验真并生成精读副本', 'outline')}</div></div>`
+    `<div class="brain-actions">${btn('importfacts', '导入并生成精读副本', 'outline')}</div></div>`
   )
 }
 function diffTable(diff) {
@@ -1145,6 +1294,38 @@ function jumpTarget(link) {
 function jumpCheck(n, i) {
   jumpTarget(c.checks[n]?.targets?.[i])
 }
+function scheduleExportRefresh(delayMs = 600) {
+  const origin = c
+  const originModal = activeModal
+  setTimeout(async () => {
+    try {
+      if (!origin || origin !== c) return
+      const latest = await api(origin.id)
+      if (origin !== c || latest.version !== c.version) return
+      // 下载只影响导出记录，避免刷新整个案卷或替换正在编辑的输入。
+      c.facts_export_status = latest.facts_export_status
+      if (c.deliverables && latest.deliverables) {
+        c.deliverables.export_status = latest.deliverables.export_status
+      }
+      renderTopBar()
+      if (!originModal || !modal.open || activeModal !== originModal) return
+      const scroll = modal.scrollTop
+      if (originModal.kind === 'issues') {
+        const banner = modal.querySelector('.exp-banner')
+        if (banner) banner.outerHTML = renderExportBannerFor(c.deliverables?.export_status?.draft, '买卖合同《起诉状初稿》')
+      } else if (originModal.kind === 'deliverables') {
+        if (editingEvDoc || $('#newGapInput')?.value) return
+        actions.deliverables()
+      } else if (originModal.kind === 'facts') {
+        actions.facts()
+      }
+      modal.scrollTop = scroll
+    } catch {
+      if (origin === c && originModal === activeModal) toast('未能更新导出记录，请重新打开窗口核对。')
+    }
+  }, delayMs)
+}
+
 Object.assign(actions, {
   audit: () => {
     dialog(
@@ -1158,6 +1339,8 @@ Object.assign(actions, {
             c.reprocessed_from.version +
             '</a>'
           : ''),
+      '',
+      'audit',
     )
     modal.classList.add('audit')
   },
@@ -1197,21 +1380,28 @@ Object.assign(actions, {
         : btn('dldeliv:internal', '导出《内部核验底稿》(.docx)', 'solid tiny') +
           btn('dldeliv:client_checklist', '导出委托人清单 (.docx)', 'outline tiny') +
           btn('dldeliv:evidence', '导出证据目录 (.docx)', 'outline tiny')
-    dialog('证据目录与内部核验底稿（理卷 · Folio）', renderDeliverablesModal(), foot)
+    dialog('证据目录与内部核验底稿（理卷 · Folio）', renderDeliverablesModal(), foot, 'deliverables')
     modal.classList.add('audit', 'wide-modal')
+    if (delivTab === 'evidence' && editingEvDoc && $('#evTitle')) captureEvEditBaseline()
+    else clearEvEditTracking()
   },
   delivtab: (k) => {
     delivTab = k
-    editingEvDoc = ''
+    clearEvEditState()
     actions.deliverables()
   },
   editev: (did) => {
+    const prevScroll = modal.open && activeModal?.kind === 'deliverables' ? modal.scrollTop : 0
     editingEvDoc = editingEvDoc === did ? '' : did
+    clearEvEditTracking()
     actions.deliverables()
+    modal.scrollTop = prevScroll
   },
   cancelev: () => {
-    editingEvDoc = ''
+    const prevScroll = modal.open && activeModal?.kind === 'deliverables' ? modal.scrollTop : 0
+    clearEvEditState()
     actions.deliverables()
+    modal.scrollTop = prevScroll
   },
   saveev: async (gid) => {
     const payload = {
@@ -1222,11 +1412,13 @@ Object.assign(actions, {
       purpose: $('#evPurpose')?.value || '',
       note: $('#evNote')?.value || '',
     }
+    const prevScroll = modal.scrollTop
     c = await api(c.id + '/deliverables', JSON.stringify(payload))
     d = byId(d.id) || c.docs[0]
-    editingEvDoc = ''
+    clearEvEditState()
     draw(true)
     actions.deliverables()
+    modal.scrollTop = prevScroll
     toast('已保存证据组修订（重新整理时自动保留）')
   },
   toggleev: async (gid, flag) => {
@@ -1247,7 +1439,7 @@ Object.assign(actions, {
     if (!dst_gid) return
     c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_merge', src_gid, dst_gid }))
     d = byId(d.id) || c.docs[0]
-    editingEvDoc = ''
+    clearEvEditState()
     draw(true)
     actions.deliverables()
     toast('已合并证据组')
@@ -1263,7 +1455,7 @@ Object.assign(actions, {
     if (!confirm('恢复为系统自动智能分组？你手动调整的组名、顺序和证明目的将被重置。')) return
     c = await api(c.id + '/deliverables', JSON.stringify({ op: 'reset_groups' }))
     d = byId(d.id) || c.docs[0]
-    editingEvDoc = ''
+    clearEvEditState()
     draw(true)
     actions.deliverables()
     toast('已恢复系统智能分组')
@@ -1307,14 +1499,7 @@ Object.assign(actions, {
     document.body.append(a)
     a.click()
     a.remove()
-    setTimeout(async () => {
-      try {
-        c = await api(c.id)
-        d = byId(d.id) || c.docs[0]
-        draw(true)
-        if (modal.open) actions.deliverables()
-      } catch {}
-    }, 600)
+    scheduleExportRefresh(600)
   },
   dlfacts: (fmt) => {
     const a = document.createElement('a')
@@ -1323,14 +1508,7 @@ Object.assign(actions, {
     document.body.append(a)
     a.click()
     a.remove()
-    setTimeout(async () => {
-      try {
-        c = await api(c.id)
-        d = byId(d.id) || c.docs[0]
-        draw(true)
-        if (modal.open) actions.facts()
-      } catch {}
-    }, 600)
+    scheduleExportRefresh(600)
   },
   openjob: (jid) => {
     const j = trackedJobs.get(jid)
@@ -1357,7 +1535,8 @@ Object.assign(actions, {
         renderCaseFacts(c.case_facts),
         btn('dlfacts:docx', '导出 Word', 'outline tiny') +
           btn('dlfacts:html', '离线看板', 'outline tiny') +
-          btn('brain', '更换大脑 / 导入 JSON', 'outline tiny'),
+          btn('brain', '更换模型 / 导入 JSON', 'outline tiny'),
+        'facts',
       )
       modal.classList.add('audit', 'wide-modal')
     } else {
@@ -1365,7 +1544,7 @@ Object.assign(actions, {
     }
   },
   brain: () => {
-    dialog('全案精读 · 可插拔大脑（模式 A）', brainModalHtml())
+    dialog('补充全案事实（可选）', brainModalHtml(), '', 'brain')
     modal.classList.add('audit')
   },
   runbrain: async () => {
@@ -1420,7 +1599,7 @@ Object.assign(actions, {
   },
   diff: () => {
     if (!c.reorg_diff) return toast('当前案卷暂无改前对比数据')
-    dialog('重新整理 · 改前后对比', diffTable(c.reorg_diff))
+    dialog('重新整理 · 改前后对比', diffTable(c.reorg_diff), '', 'diff')
     modal.classList.add('audit')
   },
   jumpdoc: (eid) => {
@@ -1463,10 +1642,7 @@ function draw(keep = false) {
   const right = keep ? $('.body')?.scrollTop : 0,
     dir = $('.directory')?.scrollTop ?? 0
   const coords = keep ? [$('.paper')?.scrollLeft, $('.paper')?.scrollTop] : null
-  $('#top').innerHTML =
-    brand +
-    `<span class="divider"></span>${btn('cases', '全部案件', 'crumb')}<span class="sep">/</span><strong class="caseTitle truncate" title="${esc(c.display_name)}">${esc(c.display_name)}</strong>${c.demo ? '<em>模拟</em>' : ''}<div class="space"></div>
- ${local}${btn('brief', icon('note') + '案情介绍', 'plain')}${reviewTools()}`
+  renderTopBar()
   app.innerHTML = `<div class="desk">${side()}<section class="viewer">${toolbar()}<div class="paper"></div></section>
  <section class="inspector"><nav>${['提取事实', '识别全文', '笔记'].map((s, i) => btn('tab:' + i, s + (i === 2 && d.marks.length ? `<sup>${d.marks.length}</sup>` : ''), tab === i ? 'selected' : '')).join('')}</nav>
  ${[facts, ocr, notes][tab]()}</section></div>`
@@ -1681,9 +1857,15 @@ function popup(sel, r) {
 }
 document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest('.popup,dialog') && !modal.open) clearSelection()
+  const more = $('details.top-more[open]')
+  if (more && !more.contains(e.target)) more.open = false
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !modal.open) clearSelection()
+  if (e.key === 'Escape' && !modal.open) {
+    clearSelection()
+    const more = $('details.top-more[open]')
+    if (more) more.open = false
+  }
 })
 function manage(id) {
   const x = byId(id)
@@ -1942,7 +2124,7 @@ function ocr() {
    .map((_, i) => {
      const lines = d.spans.filter((s) => s.page === i)
      return `<div class="pageTitle">第 ${i + 1} 页 ${d.ocr_ok.includes(i) ? ' · 已核对' : ''}</div>
- ${lines.map((s) => `<div class="lineText" data-id="${s.id}"><div class="textWrap">${btn('line:' + s.id, esc(s.text || '（空行）'), 'prose')}${s.vision_text || s.alternative ? '<details><summary>查看两次识别</summary>Vision · ' + esc(s.vision_text || s.original || s.text) + '<br>Paddle · ' + esc(s.vision_text ? s.original || s.text : s.alternative) + '</details>' : ''}</div>${ib('correct:' + s.id, 'edit', '修订文字')}</div>`).join('') || btn('blank:' + i, '补录本页文字', 'outline')}`
+ ${lines.map((s) => `<div class="lineText${focus?.id === s.id ? ' on' : ''}" data-id="${s.id}"><div class="textWrap">${btn('line:' + s.id, esc(s.text || '（空行）'), 'prose')}${s.vision_text || s.alternative ? '<details><summary>查看两次识别</summary>Vision · ' + esc(s.vision_text || s.original || s.text) + '<br>Paddle · ' + esc(s.vision_text ? s.original || s.text : s.alternative) + '</details>' : ''}</div>${ib('correct:' + s.id, 'edit', '修订文字')}</div>`).join('') || btn('blank:' + i, '补录本页文字', 'outline')}`
    })
    .join('')}<p id="noresult" hidden>未找到匹配文字</p></div>${ocrFooter()}`
 }
@@ -2104,10 +2286,23 @@ document.addEventListener('mouseup', (e) => {
   popup({ page, box: s.box, quote: sel.toString().slice(0, 6000) }, rect)
 })
 document.addEventListener('click', async (e) => {
+  const inMore = e.target.closest('details.top-more')
+  if (inMore && e.target.closest('a, [data-do]')) inMore.open = false
   const b = e.target.closest('[data-do]')
   if (!b || submitting) return
   const [action, ...args] = b.dataset.do.split(':')
   if (action === 'line' && selection) return
+  if (isEvEditDirty() && action === 'dldeliv') {
+    toast('请先保存或取消证据组修订，再导出。')
+    return
+  }
+  if (isEvEditDirty() && action !== 'saveev') {
+    const scrollTop = modal.scrollTop
+    if (!confirmDiscardEvEdit()) {
+      restoreEvEditFocus(null, scrollTop)
+      return
+    }
+  }
   if ($('.inline') && !['saveitem', 'fix', 'cancel', 'plus', 'minus', 'fit', 'rotate'].includes(action)) {
     if (!confirm('放弃本次未保存的修改？')) return
     draw(true)
@@ -2121,18 +2316,38 @@ document.addEventListener('click', async (e) => {
     submitting = false
   }
 })
+let issueCaseId = ''
 let issueData = null
 let issueTab = 'table'
 let issueFilter = 'all'
 let covLayerFilter = 'all'
 let issueScrollTop = 0
 let issueRefStore = []
-let issuePreview = { mode: 'empty', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: '' }
+let issuePreview = emptyIssuePreview()
+
+function issueRefKey(ref) {
+  if (!ref || !ref.doc) return ''
+  return JSON.stringify([
+    ref.doc, ref.page ?? 0, ref.item, ref.ref_id, ref.id, ref.sids, ref.regions, ref.quote, ref.label,
+  ])
+}
+
+function issueEffectivePage(ref) {
+  const targetDoc = byId(ref.doc)
+  const totalPages = (targetDoc && targetDoc.pages) || ref.total_pages || 1
+  const basePg = ref.page || 0
+  const offset = issuePreview.level === 4 ? issuePreview.pageOffset || 0 : 0
+  return Math.max(0, Math.min(totalPages - 1, basePg + offset))
+}
 
 function regIssueRef(ref) {
   const idx = issueRefStore.length
   issueRefStore.push(ref)
   return idx
+}
+
+function emptyIssuePreview(clearedNotice = '') {
+  return { mode: 'empty', refIdx: -1, refKey: '', level: 1, pageOffset: 0, pairKey: '', txId: '', clearedNotice }
 }
 
 function renderIssuePreviewHtml() {
@@ -2209,9 +2424,12 @@ function renderIssuePreviewHtml() {
       </details>
     </div>`
   }
-  const ref = issueRefStore[issuePreview.refIdx]
-  if (!ref || !ref.doc) {
+  const ref =
+    issuePreview.mode === 'source' && issuePreview.refIdx >= 0 ? issueRefStore[issuePreview.refIdx] : null
+  const refValid = Boolean(ref && ref.doc && (!issuePreview.refKey || issueRefKey(ref) === issuePreview.refKey))
+  if (!refValid) {
     return `<div class="issue-empty">
+      ${issuePreview.clearedNotice ? `<div class="warn">${esc(issuePreview.clearedNotice)}</div>` : ''}
       <h4>原图 4 级渐进核验台</h4>
       <p>点击左侧表格任意「支持来源」「反证／限定」或「核对疑似同笔」，即可在不丢失左表滚动位置与筛选的前提下就地展开：</p>
       <ol>
@@ -2225,7 +2443,7 @@ function renderIssuePreviewHtml() {
   const lv = issuePreview.level || 1
   const targetDoc = byId(ref.doc)
   const totalPages = (targetDoc && targetDoc.pages) || ref.total_pages || 1
-  const curPg = Math.max(0, Math.min(totalPages - 1, (ref.page || 0) + (issuePreview.pageOffset || 0)))
+  const curPg = issueEffectivePage(ref)
   const rot = targetDoc && targetDoc.refs?.[curPg] ? pageRotation(targetDoc, curPg) : 0
   const imgUrl = `/api/${c.id}/page/${encodeURIComponent(ref.doc)}/${curPg}?v=${c.version}`
   const isSamePg = curPg === (ref.page || 0)
@@ -2329,13 +2547,23 @@ function refreshIssuePreviewOnly() {
   }
 }
 
-function renderIssuesModal() {
+function issuesModalFooter() {
+  return (
+    btn('dldraft', '导出买卖合同《起诉状初稿》(.docx)', 'solid tiny') +
+    btn('dldeliv:evidence', '导出《证据目录》(.docx)', 'outline tiny') +
+    btn('dldeliv:client_checklist', '导出《委托人补证清单》(.docx)', 'outline tiny')
+  )
+}
+
+function renderIssuesModal(opts = {}) {
   issueRefStore = []
   if (!issueData) return '<p>正在加载争点核验表…</p>'
   const sum = issueData.summary || {}
   const lsum = issueData.ledger_summary || {}
   const cov = issueData.coverage || { layers: {}, queue_summary: {}, exceptions: [] }
   const estDraft = c.deliverables?.export_status?.draft
+  const visiblePairKeys = new Set()
+  const visibleTxIds = new Set()
 
   const tabsHtml = `<div class="f-tabs">
     ${btn('issuetab:table', `争点核验表（${sum.total_rows || 0}）`, issueTab === 'table' ? 'solid tiny' : 'outline tiny')}
@@ -2365,12 +2593,15 @@ function renderIssuesModal() {
     const rows = (issueData.rows || []).filter((r) => issueFilter === 'all' || r.issue_id === issueFilter)
     const trs = rows
       .map((r) => {
+        if (r.pair_key) visiblePairKeys.add(r.pair_key)
+        if (r.transaction_id) visibleTxIds.add(r.transaction_id)
         const supHtml = (r.support_refs || [])
           .map((sr) => btn('issueref:' + regIssueRef(sr) + ':1', esc(sr.label), 'anchor tiny'))
-          .join(' ')
+          .join('')
         const cntHtml = (r.counter_items || [])
           .map((ci) => {
             if (ci.kind === 'duplicate_candidate') {
+              if (ci.pair_key) visiblePairKeys.add(ci.pair_key)
               return `<div class="cnt-item warn">${esc(ci.text)} ${btn('issuededup:' + ci.pair_key, '并排对账', 'solid tiny')}</div>`
             }
             const refBtn = ci.source_ref ? ' ' + btn('issueref:' + regIssueRef(ci.source_ref) + ':1', '看原图', 'anchor tiny') : ''
@@ -2384,12 +2615,12 @@ function renderIssuesModal() {
             ? btn('issuededup:' + r.pair_key, '核对同笔', 'solid tiny')
             : ''
         return `<tr>
-          <td><span class="pill">${esc(r.issue_id)}</span><br><small>${esc(r.issue_title)}</small></td>
-          <td>${esc(r.proposition)}</td>
-          <td><span class="kind-tag k-${esc(r.fact_kind)}">${esc(r.fact_kind_label)}</span></td>
-          <td>${supHtml || '<small>—</small>'}</td>
-          <td>${cntHtml || '<small class="muted">暂无反证/限定</small>'}</td>
-          <td><span class="st-tag st-${esc(r.status)}">${esc(r.status_label)}</span>${actHtml ? '<div class="mt4">' + actHtml + '</div>' : ''}</td>
+          <td data-label="争点"><span class="pill">${esc(r.issue_id)}</span><br><small>${esc(r.issue_title)}</small></td>
+          <td data-label="待核命题">${esc(r.proposition)}</td>
+          <td data-label="性质"><span class="kind-tag k-${esc(r.fact_kind)}">${esc(NATURE_LABELS[r.fact_kind] || r.fact_kind_label)}</span></td>
+          <td data-label="支持来源">${supHtml ? `<div class="sup-list">${supHtml}</div>` : '<small>—</small>'}</td>
+          <td data-label="反证／限定">${cntHtml || '<small class="muted">暂无反证/限定</small>'}</td>
+          <td data-label="处理状态"><span class="st-tag st-${esc(r.status)}">${esc(r.status_label)}</span>${actHtml ? '<div class="mt4">' + actHtml + '</div>' : ''}</td>
         </tr>`
       })
       .join('')
@@ -2426,7 +2657,7 @@ function renderIssuesModal() {
           doc: ex.doc,
           doc_title: ex.doc_title,
           page: ex.page || 0,
-          total_pages: (byId(ex.doc)?.pages) || 1,
+          total_pages: byId(ex.doc)?.pages || 1,
           label: `${ex.doc_title} P${(ex.page || 0) + 1}`,
           sids: ex.sid ? [ex.sid] : [],
           regions: ex.box && ex.box.length ? [ex.box] : [],
@@ -2460,6 +2691,31 @@ function renderIssuesModal() {
       (cards || '<p class="hint">当前筛选下异常队列已清空。</p>')
   }
 
+  // 筛选或刷新会改变数组下标，只按原来源重新定位。
+  if (issuePreview.mode === 'source') {
+    const matchedIdx = issuePreview.refKey
+      ? issueRefStore.findIndex((r) => issueRefKey(r) === issuePreview.refKey)
+      : -1
+    if (matchedIdx >= 0) {
+      issuePreview.refIdx = matchedIdx
+      issuePreview.clearedNotice = ''
+    } else {
+      issuePreview = emptyIssuePreview('当前筛选或队列已变更，原预览来源不在当前列表中，请从左侧重新选择来源查看原图。')
+    }
+  } else if (issuePreview.mode === 'dedup') {
+    const exists = (issueData.dedup_pairs || []).some((p) => p.pair_key === issuePreview.pairKey)
+    const inView = !opts.viewChanged || (issueTab === 'table' && visiblePairKeys.has(issuePreview.pairKey))
+    if (!exists || !inView) {
+      issuePreview = emptyIssuePreview('当前筛选或队列已变更，原对账凭证不在当前列表中，请从左侧重新选择。')
+    }
+  } else if (issuePreview.mode === 'alloc') {
+    const exists = (issueData.transactions || []).some((t) => t.transaction_id === issuePreview.txId)
+    const inView = !opts.viewChanged || (issueTab === 'table' && visibleTxIds.has(issuePreview.txId))
+    if (!exists || !inView) {
+      issuePreview = emptyIssuePreview('当前筛选或队列已变更，原款项分配记录不在当前列表中，请从左侧重新选择。')
+    }
+  }
+
   return `${renderExportBannerFor(estDraft, '买卖合同《起诉状初稿》')}
     ${tabsHtml}
     ${ledgerStrip}
@@ -2469,15 +2725,28 @@ function renderIssuesModal() {
     </div>`
 }
 
-async function openIssuesModal(keepScroll = false) {
+async function openIssuesModal(keepScroll = false, opts = {}) {
+  const origin = c
+  const dialogAtRequest = activeModal
   const prevPane = $('#issueLeftPane')
-  if (keepScroll && prevPane) issueScrollTop = prevPane.scrollTop
-  issueData = await api(c.id + '/issues')
-  const foot =
-    btn('dldraft', '导出买卖合同《起诉状初稿》(.docx)', 'solid tiny') +
-    btn('dldeliv:evidence', '导出《证据目录》(.docx)', 'outline tiny') +
-    btn('dldeliv:client_checklist', '导出《委托人补证清单》(.docx)', 'outline tiny')
-  dialog(`争点核验与资金对账（${esc(issueData.cause_template)}）`, renderIssuesModal(), foot)
+  const prevScroll = keepScroll && prevPane ? prevPane.scrollTop : 0
+  let nextData
+  try {
+    nextData = await api(c.id + '/issues')
+  } catch (err) {
+    if (err && err.status === 404) {
+      throw new Error('争点核验暂不可用，请确认案件仍存在，并重启本机服务后重试')
+    }
+    throw err
+  }
+  if (origin !== c || activeModal !== dialogAtRequest) return
+  issueData = nextData
+  if (opts.nextTab !== undefined) issueTab = opts.nextTab
+  if (opts.nextFilter !== undefined) issueFilter = opts.nextFilter
+  if (opts.nextCovFilter !== undefined) covLayerFilter = opts.nextCovFilter
+  if (opts.resetPreview) issuePreview = emptyIssuePreview()
+  if (keepScroll) issueScrollTop = prevScroll
+  dialog(`争点核验与资金对账（${esc(issueData.cause_template)}）`, renderIssuesModal(opts), issuesModalFooter(), 'issues')
   modal.classList.add('audit', 'wide-modal', 'issues-modal')
   const newPane = $('#issueLeftPane')
   if (newPane && keepScroll) newPane.scrollTop = issueScrollTop
@@ -2486,26 +2755,35 @@ async function openIssuesModal(keepScroll = false) {
 
 Object.assign(actions, {
   issues: async () => {
-    issuePreview = { mode: 'empty', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: '' }
-    await openIssuesModal(false)
+    await openIssuesModal(false, { resetPreview: true })
   },
   issuetab: async (k) => {
-    issueTab = k
-    await openIssuesModal(false)
+    await openIssuesModal(false, { nextTab: k, viewChanged: true })
   },
   issueflt: async (k) => {
-    issueFilter = k
-    await openIssuesModal(false)
+    await openIssuesModal(false, { nextFilter: k, viewChanged: true })
   },
   covflt: async (k) => {
-    covLayerFilter = k
-    await openIssuesModal(false)
+    await openIssuesModal(false, { nextCovFilter: k, viewChanged: true })
   },
   issueref: (idx, lv = '1') => {
+    const ref = issueRefStore[+idx]
+    if (!ref) return
     const prev = $('#issueLeftPane')
     if (prev) issueScrollTop = prev.scrollTop
-    issuePreview = { mode: 'source', refIdx: +idx, level: +lv || 1, pageOffset: 0, pairKey: '', txId: '' }
+    issuePreview = {
+      mode: 'source',
+      refIdx: +idx,
+      refKey: issueRefKey(ref),
+      level: +lv || 1,
+      pageOffset: 0,
+      pairKey: '',
+      txId: '',
+      clearedNotice: '',
+    }
     refreshIssuePreviewOnly()
+    if (matchMedia('(max-width: 960px)').matches)
+      $('#issuePreviewPane')?.scrollIntoView({ block: 'nearest' })
   },
   issuelv: (lv) => {
     issuePreview.level = +lv || 1
@@ -2513,23 +2791,62 @@ Object.assign(actions, {
     refreshIssuePreviewOnly()
   },
   issuepg: (delta) => {
-    issuePreview.pageOffset = (issuePreview.pageOffset || 0) + (+delta || 0)
+    const ref = issuePreview.mode === 'source' ? issueRefStore[issuePreview.refIdx] : null
+    if (!ref) return
+    const targetDoc = byId(ref.doc)
+    const totalPages = (targetDoc && targetDoc.pages) || ref.total_pages || 1
+    const basePg = ref.page || 0
+    const nextPg = Math.max(0, Math.min(totalPages - 1, basePg + (issuePreview.pageOffset || 0) + (+delta || 0)))
+    issuePreview.pageOffset = nextPg - basePg
     refreshIssuePreviewOnly()
   },
   issuejump: (idx) => {
     const ref = issueRefStore[+idx]
-    if (ref) jumpTarget({ doc: ref.doc, page: (ref.page || 0) + (issuePreview.pageOffset || 0), regions: ref.regions })
+    if (!ref || !ref.doc) return
+    if (issuePreview.mode === 'source' && issuePreview.refKey && issueRefKey(ref) !== issuePreview.refKey) return
+    const targetDoc = byId(ref.doc)
+    if (!targetDoc) return
+    const basePg = ref.page || 0
+    const curPg = issueEffectivePage(ref)
+    const isSamePg = curPg === basePg
+    close()
+    select(targetDoc, curPg)
+    tab = 1
+    let matchedSpan = null
+    if (isSamePg) {
+      const pageSpans = (targetDoc.spans || []).filter((s) => s.page === curPg)
+      if (ref.sids && ref.sids.length) {
+        matchedSpan = pageSpans.find((s) => ref.sids.includes(s.id)) || null
+      }
+      if (ref.regions && ref.regions.length) {
+        focus = { page: curPg, regions: ref.regions, ...(matchedSpan ? { id: matchedSpan.id } : {}) }
+      } else if (matchedSpan) {
+        focus = matchedSpan
+      }
+    } else {
+      focus = null
+    }
+    draw()
+    if (isSamePg && matchedSpan) {
+      const lineEl = all('.lineText').find((el) => el.dataset.id === matchedSpan.id)
+      if (lineEl) {
+        lineEl.classList.add('on')
+        lineEl.scrollIntoView({ block: 'center' })
+        return
+      }
+    }
+    all('.pageTitle')[curPg]?.scrollIntoView({ block: 'start' })
   },
   issuededup: (pk) => {
     const prev = $('#issueLeftPane')
     if (prev) issueScrollTop = prev.scrollTop
-    issuePreview = { mode: 'dedup', refIdx: -1, level: 1, pageOffset: 0, pairKey: pk, txId: '' }
+    issuePreview = { mode: 'dedup', refIdx: -1, refKey: '', level: 1, pageOffset: 0, pairKey: pk, txId: '', clearedNotice: '' }
     refreshIssuePreviewOnly()
   },
   issuealloc: (tid) => {
     const prev = $('#issueLeftPane')
     if (prev) issueScrollTop = prev.scrollTop
-    issuePreview = { mode: 'alloc', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: tid }
+    issuePreview = { mode: 'alloc', refIdx: -1, refKey: '', level: 1, pageOffset: 0, pairKey: '', txId: tid, clearedNotice: '' }
     refreshIssuePreviewOnly()
   },
   pairdec: async (pk, dec) => {
@@ -2586,19 +2903,25 @@ Object.assign(actions, {
     document.body.append(a)
     a.click()
     a.remove()
-    setTimeout(async () => {
-      try {
-        c = await api(c.id)
-        d = byId(d.id) || c.docs[0]
-        draw(true)
-        if (modal.open && modal.classList.contains('issues-modal')) await openIssuesModal(true)
-      } catch {}
-    }, 800)
+    scheduleExportRefresh(800)
   },
 })
-window.onhashchange = () => route().catch((e) => toast(e.message))
+window.onhashchange = () => {
+  if (isEvEditDirty()) {
+    const activeEl = document.activeElement
+    const scrollTop = modal.scrollTop
+    if (!confirmDiscardEvEdit()) {
+      history.replaceState(null, '', lastHash || '#')
+      restoreEvEditFocus(activeEl, scrollTop)
+      return
+    }
+    clearEvEditState()
+  }
+  lastHash = location.hash
+  route().catch((e) => toast(e.message))
+}
 window.onbeforeunload = (e) => {
-  if ($('.inline') || files.length || $('#memo')) {
+  if ($('.inline') || files.length || $('#memo') || isEvEditDirty()) {
     e.preventDefault()
     e.returnValue = true
   }
