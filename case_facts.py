@@ -435,13 +435,28 @@ def verify_and_ground(case, raw_payload, *, engine="agent", covered_docs=None, t
     warnings = []
     redo = []
 
-    def add_redo(target_type, d_id, reason, raw_entry, *, fact_id="", fact_title="", rec_idx=0):
+    def add_redo(
+        target_type,
+        d_id,
+        reason,
+        raw_entry,
+        *,
+        fact_id="",
+        fact_title="",
+        fact_state="",
+        fact_type="",
+        fact_key=True,
+        rec_idx=0,
+    ):
         redo.append(
             dict(
                 redo_id=f"R{len(redo) + 1:02d}",
                 target_type=target_type,
                 fact_id=fact_id,
                 fact_title=fact_title,
+                fact_state=fact_state,
+                fact_type=fact_type,
+                fact_key=fact_key,
                 rec_idx=rec_idx,
                 d=d_id,
                 reason=reason,
@@ -495,13 +510,35 @@ def verify_and_ground(case, raw_payload, *, engine="agent", covered_docs=None, t
                 rejected_recs += 1
                 msg = f"材料编号 {did} 不存在"
                 errors.append(f"{fid} 记载#{r_idx}: {msg}，已拒收")
-                add_redo("rec", did, msg, rr, fact_id=fid, fact_title=title, rec_idx=r_idx)
+                add_redo(
+                    "rec",
+                    did,
+                    msg,
+                    rr,
+                    fact_id=fid,
+                    fact_title=title,
+                    fact_state=state,
+                    fact_type=ftype,
+                    fact_key=bool(rf.get("key")),
+                    rec_idx=r_idx,
+                )
                 continue
             rec, rej = _validate_single_rec(doc, doc_full_text[did], rr, fid, warnings)
             if not rec:
                 rejected_recs += 1
                 errors.append(f"{fid} 记载#{r_idx} ({did}): {rej}，已拒收")
-                add_redo("rec", did, rej, rr, fact_id=fid, fact_title=title, rec_idx=r_idx)
+                add_redo(
+                    "rec",
+                    did,
+                    rej,
+                    rr,
+                    fact_id=fid,
+                    fact_title=title,
+                    fact_state=state,
+                    fact_type=ftype,
+                    fact_key=bool(rf.get("key")),
+                    rec_idx=r_idx,
+                )
                 continue
             recs_out.append(rec)
 
@@ -711,15 +748,21 @@ def merge_redo_patch(case, base_bundle, patch_raw, redo_tickets):
                 if sig not in existing_sigs:
                     facts_by_id[fid]["recs"].append(rec)
             else:
-                # 整条事实首轮因仅有 1 条坏记载被拒收时，按原票据标题补建该事实
+                # 整条事实首轮因仅有 1 条坏记载被拒收时，按原票据保留原 state (occ/agr/est)、类型与标题补建
+                st = str(ticket.get("fact_state") or "occ").strip()
+                if st not in FACT_STATES:
+                    st = "occ"
+                ft = str(ticket.get("fact_type") or "other").strip()
+                if ft not in EVENT_TYPES:
+                    ft = "other"
                 new_f = dict(
                     id=fid,
-                    t="other",
-                    type_label=EVENT_TYPES["other"],
+                    t=ft,
+                    type_label=EVENT_TYPES[ft],
                     title=ticket.get("fact_title") or fid,
-                    state="occ",
-                    state_label=FACT_STATES["occ"],
-                    key=True,
+                    state=st,
+                    state_label=FACT_STATES[st],
+                    key=bool(ticket.get("fact_key", True)),
                     stmt_only=rec["stmt"],
                     recs=[rec],
                 )

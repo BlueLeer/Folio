@@ -1361,6 +1361,132 @@ footer a.tiny {
 .entry.flash {
   animation: factFlash 0.9s ease;
 }
+.f-tag.est {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+.stale-dot {
+  background: #fde8e8;
+  color: #9b1c1c;
+  font-style: normal;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  margin-left: 5px;
+}
+.exp-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  margin-bottom: 10px;
+  background: #f3f6f4;
+  border: 1px solid var(--line);
+  color: #364a43;
+}
+.exp-banner.fresh {
+  background: #e9f6ef;
+  border-color: #b7dfc9;
+  color: #166534;
+}
+.exp-banner.stale {
+  background: #fff4e5;
+  border-color: #f3c485;
+  color: #8a4b08;
+}
+.exp-hist {
+  margin: -4px 0 10px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.exp-hist summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.exp-hist ul {
+  list-style: none;
+  padding: 6px 0 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.exp-hist li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  background: #fafbf9;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#job-dock {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(340px, calc(100vw - 36px));
+  pointer-events: none;
+}
+.job-card {
+  pointer-events: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  border-radius: 10px;
+  padding: 11px 13px;
+  box-shadow: 0 10px 28px rgba(16, 41, 32, 0.14);
+}
+.job-card.ok {
+  border-left-color: #16a34a;
+}
+.job-card.err {
+  border-left-color: #b42318;
+}
+.job-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.job-top small {
+  color: var(--sub);
+}
+.job-stage {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #465852;
+  overflow-wrap: anywhere;
+}
+.job-bar {
+  margin-top: 8px;
+  height: 5px;
+  border-radius: 99px;
+  background: #e7eeea;
+  overflow: hidden;
+}
+.job-bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.job-card.ok .job-bar span {
+  background: #16a34a;
+}
+.job-card.err .job-bar span {
+  background: #b42318;
+}
+.job-ops {
+  margin-top: 9px;
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
 @keyframes factFlash {
   0% {
     box-shadow: 0 0 0 3px rgba(28, 93, 72, 0.45);

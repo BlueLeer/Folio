@@ -10,14 +10,17 @@
    导出全程只读，零模型调用、零 OCR 调用。
 """
 
+import hashlib
 import html
 import io
+import json
 import re
 import zipfile
 from datetime import datetime
+from pathlib import Path
 
 from docx import Document
-from docx.shared import Pt
+from docx.shared import Mm, Pt
 
 import decisions
 
@@ -54,8 +57,143 @@ def _cite_tag(r):
     return f"[{r['d']} 第{(r.get('page') or 0) + 1}页]"
 
 
+def _md_prose(s):
+    """转义 Markdown 正文中的原始 HTML 标签（防 OCR 文本中的 <script>/<img> 在 Markdown 预览器中执行）。"""
+    return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", str(s or "")).replace("</", "&lt;/")
+
+
 def _md_cell(s):
-    return str(s or "").replace("|", "\\|").replace("\n", " ").strip()
+    return _md_prose(s).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def facts_fingerprint(case):
+    """计算全案交付内容的确定性指纹（16位 hex）；任何事实、OCR 引用、裁决或范围变化都会触发指纹变化。"""
+    m = build_delivery_model(case)
+    if not m:
+        return ""
+    dv = m["decision_view"]
+    canonical = dict(
+        case_name=m["case_name"],
+        cause=m["cause"],
+        summary=m["summary"],
+        scope_notes=m["scope_notes"],
+        chronicle=[
+            dict(
+                id=fr["id"],
+                title=fr["title"],
+                state=fr["state"],
+                stmt_only=fr["stmt_only"],
+                date_display=fr["date_display"],
+                narrative_line=fr["narrative_line"],
+                status_summary=fr["status_summary"],
+                recs=[
+                    dict(d=r["d"], page=r.get("page", 0), sids=r.get("sids") or [], q=r.get("q", ""), s=r.get("s", ""), amt=r.get("amt"))
+                    for r in fr["recs"]
+                ],
+            )
+            for fr in m["chronicle"]
+        ],
+        decisions=[
+            dict(
+                target_key=t["target_key"],
+                fingerprint=t["fingerprint"],
+                decision=(
+                    dict(
+                        state=(t.get("decision") or {}).get("state"),
+                        status=(t.get("decision") or {}).get("status"),
+                        chosen_option_sig=(t.get("decision") or {}).get("chosen_option_sig"),
+                        stale=(t.get("decision") or {}).get("stale"),
+                        note=(t.get("decision") or {}).get("note"),
+                    )
+                    if t.get("decision")
+                    else None
+                ),
+            )
+            for t in dv["targets"]
+        ],
+        unmatched=[u.get("decision_id") for u in dv["unmatched"]],
+    )
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _pending_summary(dv):
+    prog = (dv or {}).get("progress") or {}
+    pending = max(0, int(prog.get("total", 0)) - int(prog.get("decided", 0)))
+    stale = int(prog.get("stale", 0))
+    unmatched = int(prog.get("unmatched", 0))
+    bits = []
+    if pending:
+        bits.append(f"待裁决 {pending} 项")
+    if stale:
+        bits.append(f"原裁决过期需复核 {stale} 项")
+    if unmatched:
+        bits.append(f"未匹配历史裁决 {unmatched} 项")
+    return " · ".join(bits) if bits else "当前无未决分歧"
+
+
+def record_export(case_dir, case, fmt, filename):
+    """在独立侧车文件 exports.json 记录导出版本与指纹（绝不修改 case.json 字节）。"""
+    fp = facts_fingerprint(case)
+    dv = decisions.reconcile(case)
+    prog = dv["progress"]
+    entry = dict(
+        fmt=fmt,
+        filename=filename,
+        version=int(case.get("version") or 1),
+        facts_fp=fp,
+        exported_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        pending=max(0, prog["total"] - prog["decided"]),
+        stale_decisions=prog["stale"],
+    )
+    p = Path(case_dir) / "exports.json"
+    rows = []
+    if p.exists():
+        try:
+            rows = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(rows, list):
+                rows = []
+        except Exception:
+            rows = []
+    rows.insert(0, entry)
+    rows = rows[:30]
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+    return entry
+
+
+def export_status(case_dir, case):
+    """计算当前案卷导出历史及是否因后续事实/OCR/裁决改动而过期。"""
+    cur_fp = facts_fingerprint(case)
+    cur_ver = int(case.get("version") or 1)
+    p = Path(case_dir) / "exports.json"
+    rows = []
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                rows = raw
+        except Exception:
+            rows = []
+    history = []
+    for r in rows[:10]:
+        rfp = str(r.get("facts_fp") or "")
+        rver = int(r.get("version") or 0)
+        stale = bool(cur_fp and rfp and rfp != cur_fp)
+        reason = ""
+        if stale:
+            reason = f"导出时版本 v{rver}（指纹 {rfp[:8]}）之后，事实、OCR 或律师裁决已发生变化"
+        history.append({**r, "stale": stale, "stale_reason": reason})
+    latest = history[0] if history else None
+    return dict(
+        current_version=cur_ver,
+        current_fp=cur_fp,
+        has_exports=bool(history),
+        latest=latest,
+        is_stale=bool(latest and latest["stale"]),
+        history=history,
+    )
 
 
 def build_delivery_model(case):
@@ -257,22 +395,25 @@ def build_delivery_model(case):
 
 
 def export_md(case):
-    """导出纯 Markdown 大事记表、带引注事实经过与冲突裁决清单。"""
+    """导出纯 Markdown 大事记表、带引注事实经过与冲突裁决清单（转义原始 HTML 标签）。"""
     m = build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
+    fp = facts_fingerprint(case)
+    dv = m["decision_view"]
     lines = [
-        f"# {m['case_name']} · 案件事实与核查交付稿",
-        f"- 案由：{m['cause']} | 案卷版本：v{m['case_version']} | 整理引擎：{m['engine']}",
-        f"- 取材与核验范围：{'；'.join(m['scope_notes'])}",
+        f"# {_md_prose(m['case_name'])} · 案件事实与核查交付稿",
+        f"- 案由：{_md_prose(m['cause'])} | 案卷版本：v{m['case_version']} | 内容指纹：`{fp[:8]}` | 整理引擎：{_md_prose(m['engine'])}",
+        f"- 取材与核验范围：{_md_prose('；'.join(m['scope_notes']))} | 待核状态：{_pending_summary(dv)}",
+        "- 责任声明：本稿由「理卷 · Folio」按当前案卷版本生成，仅作律师阅卷底稿与起草参考，不构成法律结论；脱离工作台后不自动同步更新。",
         "",
     ]
     if m["summary"]:
-        lines.extend(["## 一、案情概况", m["summary"], ""])
+        lines.extend(["## 一、案情概况", _md_prose(m["summary"]), ""])
     if m["parties"]:
         lines.append("## 二、相关主体")
         for p in m["parties"]:
-            lines.append(f"- **{p['name']}**（{p['role']}）")
+            lines.append(f"- **{_md_prose(p['name'])}**（{_md_prose(p['role'])}）")
         lines.append("")
 
     lines.extend(
@@ -294,18 +435,17 @@ def export_md(case):
     if m["timeline"]["occurred"]:
         lines.append("### （一）已发生事实经过")
         for fr in m["timeline"]["occurred"]:
-            lines.append(f"- {fr['narrative_line']}")
+            lines.append(f"- {_md_prose(fr['narrative_line'])}")
     if m["timeline"]["agreed"]:
         lines.append("### （二）合同/文件约定条款（不作已发生事实）")
         for fr in m["timeline"]["agreed"]:
-            lines.append(f"- {fr['narrative_line']}")
+            lines.append(f"- {_md_prose(fr['narrative_line'])}")
     if m["timeline"]["undated"]:
         lines.append("### （三）未载明具体日期的事实")
         for fr in m["timeline"]["undated"]:
-            lines.append(f"- {fr['narrative_line']}")
+            lines.append(f"- {_md_prose(fr['narrative_line'])}")
     lines.append("")
 
-    dv = m["decision_view"]
     if dv["targets"] or dv["unmatched"]:
         lines.append(f"## 五、跨文档冲突、待核项与律师裁决（已裁决 {dv['progress']['decided']}/{dv['progress']['total']}）")
         for t in dv["targets"]:
@@ -316,9 +456,9 @@ def export_md(case):
                 d_str = f"【原裁决已过期需复核】{dec.get('stale_reason', '')}"
             else:
                 d_str = "【待律师裁决】"
-            lines.append(f"- **{t['topic']}** — {t['text']} → **{d_str}**")
+            lines.append(f"- **{_md_prose(t['topic'])}** — {_md_prose(t['text'])} → **{_md_prose(d_str)}**")
         for u in dv["unmatched"]:
-            lines.append(f"- **【未匹配历史裁决】{u.get('topic', u.get('decision_id'))}** — {u.get('stale_reason', '')}")
+            lines.append(f"- **【未匹配历史裁决】{_md_prose(u.get('topic', u.get('decision_id')))}** — {_md_prose(u.get('stale_reason', ''))}")
     return "\n".join(lines) + "\n"
 
 
@@ -336,14 +476,23 @@ def _normalize_docx_zip(raw_bytes):
 
 
 def export_docx(case):
-    """导出字节可复现的 A4 Word 交付文档（.docx）。"""
+    """导出字节可复现的显式 A4 Word 交付文档（.docx）。"""
     m = build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
+    fp = facts_fingerprint(case)
+    dv = m["decision_view"]
 
     doc = Document()
+    for sec in doc.sections:
+        sec.page_width = Mm(210)
+        sec.page_height = Mm(297)
+        sec.top_margin = Mm(25.4)
+        sec.bottom_margin = Mm(25.4)
+        sec.left_margin = Mm(25.4)
+        sec.right_margin = Mm(25.4)
     fixed_dt = datetime(2020, 1, 1, 0, 0, 0)
-    doc.core_properties.author = "律师办案助手"
+    doc.core_properties.author = "理卷 · Folio"
     doc.core_properties.title = f"{m['case_name']} · 案件事实与核查交付稿"
     doc.core_properties.created = fixed_dt
     doc.core_properties.modified = fixed_dt
@@ -353,8 +502,13 @@ def export_docx(case):
     style.font.size = Pt(10.5)
 
     doc.add_heading(f"{m['case_name']} · 案件事实与核查交付稿", level=1)
-    doc.add_paragraph(f"案由：{m['cause']} ｜ 案卷版本：v{m['case_version']} ｜ 整理引擎：{m['engine']}")
-    doc.add_paragraph(f"取材与核验范围：{'；'.join(m['scope_notes'])}（本稿仅作阅卷核对与文书起草底稿，不替代律师专业判断）")
+    doc.add_paragraph(
+        f"案由：{m['cause']} ｜ 案卷版本：v{m['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 整理引擎：{m['engine']}"
+    )
+    doc.add_paragraph(
+        f"取材与核验范围：{'；'.join(m['scope_notes'])} ｜ 待核状态：{_pending_summary(dv)}"
+    )
+    doc.add_paragraph("责任声明：本稿由「理卷 · Folio」生成，仅作律师阅卷底稿与起草参考，不构成法律结论；脱离工作台后不自动同步更新。")
 
     if m["summary"]:
         doc.add_heading("一、案情概况", level=2)
@@ -416,6 +570,7 @@ def export_html(case):
     m = build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
+    fp = facts_fingerprint(case)
     e = lambda s: html.escape(str(s or ""), quote=True)
 
     def render_tl_group(title, items):
@@ -512,6 +667,7 @@ h3{{margin:16px 0 8px;font-size:14.5px;color:#1c5d48}}
 .rec{{font-size:13px;color:#41544d;margin-top:4px}}
 .tag{{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#eaf3ef;color:#1c5d48;margin-left:4px}}
 .tag.agr{{background:#ebf1f8;color:#2b547e}}
+.tag.est{{background:#f3e8ff;color:#6b21a8}}
 .tag.warn{{background:#fcf4e3;color:#8a5612}}
 .tag.ok{{background:#e3f4ec;color:#166534}}
 .tag.danger{{background:#fde8e8;color:#9b1c1c}}
@@ -533,7 +689,8 @@ tr.conflict-row td:first-child{{background:#fff8eb}}
 <body>
 <header>
   <h1>{e(m['case_name'])} · 离线案件看板</h1>
-  <div class="meta">案由：{e(m['cause'])} ｜ 案卷版本：v{e(m['case_version'])} ｜ 整理引擎：{e(m['engine'])} ｜ {'；'.join(e(x) for x in m['scope_notes'])}</div>
+  <div class="meta">案由：{e(m['cause'])} ｜ 案卷版本：v{e(m['case_version'])} ｜ 内容指纹：{e(fp[:8])} ｜ 整理引擎：{e(m['engine'])} ｜ 待核状态：{e(_pending_summary(dv))}</div>
+  <div class="meta">取材范围：{'；'.join(e(x) for x in m['scope_notes'])} ｜ 仅作律师阅卷底稿，脱离工作台后不自动同步</div>
   {f"<p>{e(m['summary'])}</p>" if m['summary'] else ""}
 </header>
 <nav>

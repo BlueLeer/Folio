@@ -186,6 +186,94 @@ async function addFiles(list) {
   queue()
   if (errors.length) toast(errors.join(' · '))
 }
+const trackedJobs = new Map()
+let jobPollTimer = null
+
+function ensureJobDock() {
+  let el = $('#job-dock')
+  if (!el) {
+    el = document.createElement('div')
+    el.id = 'job-dock'
+    document.body.append(el)
+  }
+  return el
+}
+
+function renderJobDock() {
+  const list = [...trackedJobs.values()]
+  const dock = ensureJobDock()
+  if (!list.length) {
+    dock.innerHTML = ''
+    return
+  }
+  dock.innerHTML = list
+    .map((j) => {
+      const cls = j.status === 'done' ? 'ok' : j.status === 'error' ? 'err' : 'run'
+      const openBtn =
+        j.status === 'done' && j.result?.cid
+          ? btn(
+              'openjob:' + j.id,
+              j.result.route === 'diff' ? '查看改前对比' : '打开案卷',
+              'solid tiny',
+            )
+          : ''
+      const dismissBtn =
+        j.status === 'done' || j.status === 'error' ? btn('dismissjob:' + j.id, '关闭', 'text tiny') : ''
+      const pct = j.status === 'done' ? 100 : j.progress || 0
+      return `<div class="job-card ${cls}"><div class="job-top"><strong>${esc(j.title)}</strong><small>${j.elapsed_sec || 0}s</small></div><div class="job-stage">${esc(
+        j.status === 'error' ? j.error : j.stage,
+      )}</div><div class="job-bar"><span style="width:${pct}%"></span></div>${
+        openBtn || dismissBtn ? `<div class="job-ops">${openBtn}${dismissBtn}</div>` : ''
+      }</div>`
+    })
+    .join('')
+}
+
+function trackJob(job, opts = {}) {
+  trackedJobs.set(job.id, { ...job, _opts: opts })
+  renderJobDock()
+  if (!jobPollTimer) jobPollTimer = setInterval(pollJobs, 1200)
+}
+
+async function pollJobs() {
+  const active = [...trackedJobs.values()].filter((j) => j.status === 'queued' || j.status === 'running')
+  if (!active.length) {
+    clearInterval(jobPollTimer)
+    jobPollTimer = null
+    return
+  }
+  for (const prev of active) {
+    try {
+      const fresh = await api('jobs/' + prev.id)
+      const merged = { ...fresh, _opts: prev._opts }
+      trackedJobs.set(prev.id, merged)
+      if (fresh.status === 'done') {
+        const res = fresh.result || {}
+        toast(fresh.title + ' 已完成')
+        if (prev._opts?.autoOpenIfIdle && res.cid) {
+          const onCreate = !/^[\da-f]{32}$/.test(location.hash.slice(1).split('/')[0])
+          if (onCreate || (c && c.id === res.cid)) {
+            trackedJobs.delete(prev.id)
+            if (res.route) location.hash = res.cid + '/' + res.route
+            else if (location.hash === '#' + res.cid) route()
+            else location.hash = res.cid
+            if (res.errors?.length)
+              setTimeout(
+                () => dialog('部分文件未导入', res.errors.map((e) => `<p>${esc(e)}</p>`).join('')),
+                300,
+              )
+          }
+        }
+      } else if (fresh.status === 'error') {
+        toast('后台任务失败：' + fresh.error)
+      }
+    } catch {
+      // 网络瞬断时下轮继续轮询
+    }
+  }
+  renderJobDock()
+}
+
 async function start(mode) {
   const data = new FormData()
   data.append('mode', mode)
@@ -201,6 +289,20 @@ async function start(mode) {
     }
   const submit = $('[data-do=submit]')
   if (submit) submit.disabled = true
+  // 用户上传真实材料走后台异步任务，不阻塞当前阅卷与保存；模拟演示秒级完成保持直出
+  if (mode === 'upload') {
+    data.append('async', '1')
+    try {
+      const job = await api('import?async=1', data)
+      files = []
+      close()
+      trackJob(job, { autoOpenIfIdle: true })
+      toast('已提交后台识别与整理，期间可继续阅卷或浏览其他案卷')
+    } finally {
+      if (submit) submit.disabled = false
+    }
+    return
+  }
   const loading = document.createElement('dialog')
   loading.innerHTML =
     '<div class="line"><div class="spin"></div><h2>正在整理材料</h2></div><p>本机识别文字、整理目录并提取重点事实…</p>'
@@ -419,8 +521,9 @@ function reviewTools() {
   const hasLayout = c.docs.some((x) => x.profile) || (c.checks && c.checks.length)
   const classic = c.docs.some((x) => x.kind !== '其他') || c.demo
   const factCount = c.case_facts?.facts?.length || 0
+  const staleDot = c.facts_export_status?.is_stale ? '<em class="stale-dot" title="已有事实/裁决变更，上次导出已过期">旧稿过期</em>' : ''
   return (
-    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : ''), 'outline') +
+    btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline') +
     (hasLayout
       ? btn(
           'audit',
@@ -455,7 +558,7 @@ function renderTimelineView(deliv) {
           const pills = (fr.recs || [])
             .map((r) => btn('seefact:' + reg(r), esc(`${r.d} · 第${(r.page || 0) + 1}页`) + icon('loc', 12), 'anchor'))
             .join('')
-          return `<div class="tl-row"><div class="tl-when">${esc(fr.date_display)}</div><div class="tl-main"><div class="f-top"><strong>${esc(fr.id)} · ${esc(fr.title)}</strong><div class="f-badges"><span class="f-tag ${fr.state === 'agr' ? 'agr' : ''}">${esc(fr.state_label)}</span><span class="f-tag">${esc(fr.type_label)}</span>${fr.stmt_only ? '<span class="f-tag warn">仅有单方陈述</span>' : ''}${fr.has_conflict ? '<span class="f-tag danger">含待核分歧</span>' : ''}</div></div><div class="tl-pills">${pills}</div></div></div>`
+          return `<div class="tl-row"><div class="tl-when">${esc(fr.date_display)}</div><div class="tl-main"><div class="f-top"><strong>${esc(fr.id)} · ${esc(fr.title)}</strong><div class="f-badges"><span class="f-tag ${fr.state === 'agr' ? 'agr' : fr.state === 'est' ? 'est' : ''}">${esc(fr.state_label)}</span><span class="f-tag">${esc(fr.type_label)}</span>${fr.stmt_only ? '<span class="f-tag warn">仅有单方陈述</span>' : ''}${fr.has_conflict ? '<span class="f-tag danger">含待核分歧</span>' : ''}</div></div><div class="tl-pills">${pills}</div></div></div>`
         })
         .join('') +
       '</div>'
@@ -519,6 +622,26 @@ function renderMatrixView(deliv) {
     .join('')
   return `<div class="mx-wrap"><table class="mx-table"><thead><tr><th>事实</th>${head}</tr></thead><tbody>${body}</tbody></table></div>`
 }
+function renderExportStatusBox() {
+  const st = c.facts_export_status
+  if (!st || !st.has_exports) {
+    return `<div class="exp-banner">当前案卷版本 <b>v${c.version}</b>${st?.current_fp ? `（内容指纹 <code>${esc(st.current_fp.slice(0, 8))}</code>）` : ''}，尚未导出过交付稿。</div>`
+  }
+  const latest = st.latest
+  const head = st.is_stale
+    ? `<div class="exp-banner stale"><strong>旧导出已过期：</strong>上次导出 <b>v${latest.version}</b>（.${esc(latest.fmt)} · ${esc(latest.exported_at)}）后，事实、OCR 或律师裁决已变更，请重新导出最新稿件。</div>`
+    : `<div class="exp-banner fresh"><strong>最新导出有效：</strong>v${latest.version}（.${esc(latest.fmt)} · ${esc(latest.exported_at)} · 指纹 <code>${esc((latest.facts_fp || '').slice(0, 8))}</code>）与当前事实一致。</div>`
+  const rows = (st.history || [])
+    .slice(0, 5)
+    .map(
+      (r) =>
+        `<li><span>v${r.version} · .${esc(r.fmt)} · ${esc(r.exported_at)} · <code>${esc((r.facts_fp || '').slice(0, 8))}</code></span><span class="f-tag ${
+          r.stale ? 'danger' : 'ok'
+        }">${r.stale ? '已过期' : '当前有效'}</span></li>`,
+    )
+    .join('')
+  return `${head}<details class="exp-hist"><summary>最近导出记录（${st.history.length} 条）</summary><ul>${rows}</ul></details>`
+}
 function renderNarrativeView(deliv) {
   const sec = (title, list) =>
     list && list.length
@@ -526,14 +649,16 @@ function renderNarrativeView(deliv) {
       : ''
   const tl = deliv.timeline || {}
   return (
+    renderExportStatusBox() +
     `<small>以下正文与导出 Word / 离线看板 / Markdown 共用同一数据源；未决与过期分歧已显式披露，不替律师定性。</small>` +
     sec('（一）已发生事实经过', tl.occurred) +
     sec('（二）合同/文件约定条款（不作已发生事实）', tl.agreed) +
     sec('（三）未载明具体日期的事实', tl.undated) +
     `<div class="brain-actions" style="margin-top:14px">` +
-    `<a class="solid" href="/api/${c.id}/facts/export/docx">导出 Word (.docx)</a>` +
-    `<a class="outline" href="/api/${c.id}/facts/export/html">导出离线看板 (.html)</a>` +
-    `<a class="outline" href="/api/${c.id}/facts/export/md">导出 Markdown (.md)</a></div>`
+    btn('dlfacts:docx', '导出 Word (.docx)', 'solid') +
+    btn('dlfacts:html', '导出离线看板 (.html)', 'outline') +
+    btn('dlfacts:md', '导出 Markdown (.md)', 'outline') +
+    `</div>`
   )
 }
 function renderDecisionCards(dv) {
@@ -590,7 +715,7 @@ function renderCaseFacts(cf) {
     used.add(f.id)
     const badges = [
       `<span class="f-tag">${esc(f.type_label || f.t)}</span>`,
-      `<span class="f-tag ${f.state === 'agr' ? 'agr' : ''}">${esc(f.state_label || f.state)}</span>`,
+      `<span class="f-tag ${f.state === 'agr' ? 'agr' : f.state === 'est' ? 'est' : ''}">${esc(f.state_label || f.state)}</span>`,
       f.stmt_only ? '<span class="f-tag warn">仅有单方陈述</span>' : '',
     ].join('')
     const recs = (f.recs || [])
@@ -771,13 +896,45 @@ Object.assign(actions, {
     actions.facts()
     toast(op === 'revert' ? '已撤销裁决并记入审计流水' : '裁决已保存，重跑与补传后自动保留')
   },
+  dlfacts: (fmt) => {
+    const a = document.createElement('a')
+    a.href = `/api/${c.id}/facts/export/${fmt}?v=${c.version}`
+    a.download = ''
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(async () => {
+      try {
+        c = await api(c.id)
+        d = byId(d.id) || c.docs[0]
+        draw(true)
+        if (modal.open) actions.facts()
+      } catch {}
+    }, 600)
+  },
+  openjob: (jid) => {
+    const j = trackedJobs.get(jid)
+    if (!j?.result?.cid) return
+    const res = j.result
+    trackedJobs.delete(jid)
+    renderJobDock()
+    if (res.route) location.hash = res.cid + '/' + res.route
+    else if (location.hash === '#' + res.cid) route()
+    else location.hash = res.cid
+    if (res.errors?.length)
+      setTimeout(() => dialog('部分文件未导入', res.errors.map((e) => `<p>${esc(e)}</p>`).join('')), 300)
+  },
+  dismissjob: (jid) => {
+    trackedJobs.delete(jid)
+    renderJobDock()
+  },
   facts: () => {
     if (c.case_facts && c.case_facts.facts && c.case_facts.facts.length) {
       dialog(
         '全案事实表（点击任意记载直达原图高亮）',
         renderCaseFacts(c.case_facts),
-        `<a class="outline tiny" href="/api/${c.id}/facts/export/docx">导出 Word</a>` +
-          `<a class="outline tiny" href="/api/${c.id}/facts/export/html">离线看板</a>` +
+        btn('dlfacts:docx', '导出 Word', 'outline tiny') +
+          btn('dlfacts:html', '离线看板', 'outline tiny') +
           btn('brain', '更换大脑 / 导入 JSON', 'outline tiny'),
       )
       modal.classList.add('audit', 'wide-modal')
@@ -828,22 +985,16 @@ Object.assign(actions, {
       btn('reorg_fast', '快速规则整理', 'outline') + btn('reorg_ai', '重新整理（含本地 AI）', 'solid'),
     ),
   reorg_ai: async () => {
-    busy('正在重新整理案件（含本地 AI）')
-    try {
-      const result = await api(c.id + '/reorganize', JSON.stringify({ use_ai: true }))
-      location.hash = result.id + '/diff'
-    } finally {
-      close()
-    }
+    const job = await api(c.id + '/reorganize?async=1', JSON.stringify({ use_ai: true, async: true }))
+    close()
+    trackJob(job)
+    toast('已转入后台重新整理（含本地 AI），期间可继续阅卷与保存')
   },
   reorg_fast: async () => {
-    busy('正在快速重新整理案件（规则模式）')
-    try {
-      const result = await api(c.id + '/reorganize', JSON.stringify({ use_ai: false }))
-      location.hash = result.id + '/diff'
-    } finally {
-      close()
-    }
+    const job = await api(c.id + '/reorganize?async=1', JSON.stringify({ use_ai: false, async: true }))
+    close()
+    trackJob(job)
+    toast('已转入后台快速整理，完成后在右下角一键查看对比')
   },
   diff: () => {
     if (!c.reorg_diff) return toast('当前案卷暂无改前对比数据')

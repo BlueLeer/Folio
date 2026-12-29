@@ -4,7 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 from io import BytesIO
 from datetime import date, datetime
-import hashlib, os, uuid, json, re, tempfile
+import hashlib, os, uuid, json, re, tempfile, threading
 import pack as pack_mod
 import skeleton
 import reading
@@ -15,6 +15,7 @@ import cross_audit
 import decisions
 import facts_cli
 import facts_export
+import jobs
 import llm_bridge
 import reorganize
 import shutil
@@ -25,6 +26,17 @@ ROOT.mkdir(exist_ok=True)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 60 * 1024**2
 PORT = int(os.getenv("CASE_PORT", "5178"))
+_LOCKS_GUARD = threading.Lock()
+_CASE_LOCKS = {}
+
+
+def _case_lock(cid):
+    with _LOCKS_GUARD:
+        lk = _CASE_LOCKS.get(cid)
+        if lk is None:
+            lk = threading.RLock()
+            _CASE_LOCKS[cid] = lk
+        return lk
 
 
 @app.before_request
@@ -121,9 +133,25 @@ def view(c):
         "checks": evidence.audit(c),
         "decision_view": decisions.reconcile(c),
         "facts_delivery": facts_export.build_delivery_model(c),
+        "facts_export_status": facts_export.export_status(ROOT / c["id"], c),
         "display_name": reading.name(c),
         "groups": reading.GROUPS,
     }
+
+
+@app.get("/api/jobs")
+def list_jobs_endpoint():
+    return jobs.list_jobs()
+
+
+@app.get("/api/jobs/<jid>")
+def get_job_endpoint(jid):
+    if not re.fullmatch("[0-9a-f]{12}", jid):
+        abort(404)
+    j = jobs.get_job(jid)
+    if not j:
+        abort(404)
+    return j
 
 
 @app.get("/api/list")
@@ -164,53 +192,22 @@ def delete_case(cid):
     return {"deleted": cid}
 
 
-@app.post("/api/import")
-def ingest():
-    cid = request.form.get("id")
-    mode = request.form.get("mode")
-    if cid:
-        c = load(cid)
-        check(c)
-        if c["demo"] != (mode == "extra"):
-            raise ValueError("模拟案与自选材料请分开导入")
-    else:
-        cid = uuid.uuid4().hex
-        c = dict(
-            id=cid,
-            pack=pack_mod.DEFAULT,
-            demo=mode == "demo",
-            sources=[],
-            docs=[],
-            name=clean(request.form.get("name", "")),
-            brief=reading.bounded(request.form.get("brief", ""), 5000, True),
-            records=[],
-            confirmations=[],
-            custom_facts=[],
-            version=0,
-            created=datetime.now().strftime("%m-%d %H:%M"),
-            exports={},
-            history=[],
-        )
-    p = get_pack(c)
-    if mode in ("demo", "extra"):
-        files = [
-            (fp.name, fp.read_bytes())
-            for fp in sorted((BASE / "samples").glob("*.pdf"))
-            if fp.name.startswith("05") == (mode == "extra")
-        ]
-    else:
-        files = [(Path(f.filename).name, f.read()) for f in request.files.getlist("files")]
-    if not files:
-        raise ValueError("请选择材料")
-    folder = ROOT / cid
+def _run_ingest_pipeline(root, cid, base_case, files, keep, use_ai, expected_version, report=None):
+    def _rep(pct, stage):
+        if report:
+            report(pct, stage)
+
+    p = get_pack(base_case)
+    folder = root / cid
     folder.mkdir(exist_ok=True)
     scanned = []
-    keep = set(request.form.getlist("keep"))
-    before = len(c["docs"])
     errors = []
-    for name, content in files:
+    total = max(1, len(files))
+    existing_shas = {s["sha"] for s in base_case["sources"]}
+    for idx, (name, content) in enumerate(files, 1):
+        _rep(int(5 + 50 * (idx - 1) / total), f"正在识别材料 ({idx}/{total})：{name[:24]}")
         sha = hashlib.sha256(content).hexdigest()
-        if sha not in keep and any(d["sha"] == sha for d in c["sources"]):
+        if sha not in keep and sha in existing_shas:
             errors.append(name + " 已跳过重复文件")
             continue
         suffix = Path(name).suffix.lower()
@@ -232,31 +229,108 @@ def ingest():
                     page_records=page_records,
                 )
                 dest.rename(folder / sid)
-                c["sources"].append(source)
+                existing_shas.add(sha)
                 scanned.append((source, pages))
         except ValueError as e:
             errors.append(name + " " + str(e))
         except Exception:
             errors.append(name + " 无法读取，请检查是否加密、损坏或超过 80 页")
-    for parts in reading.arrange(scanned):
-        reading.build(c, parts, p)
-    added = c["docs"][before:]
-    evidence.prepare(c, added, folder)
-    for d in added:
-        if not d.get("profile"):
-            cross_audit.enrich_multipage_doc(d)
-    cross_audit.detect_photo_contract_groups(c)
+
+    with _case_lock(cid):
+        # 补充导入时重读最新案卷并核对版本，避免覆盖后台识别期间用户的人工修订
+        if expected_version is not None:
+            c = json.loads((root / cid / "case.json").read_text(encoding="utf-8"))
+            c = reading.prepare(skeleton.migrate(c, get_pack(c)), root / cid)
+            if str(c["version"]) != str(expected_version):
+                raise ValueError("导入期间案卷已被修改，请刷新后重试")
+        else:
+            c = base_case
+
+        before = len(c["docs"])
+        for source, _ in scanned:
+            c["sources"].append(source)
+        _rep(60, "正在整理目录与版面识别…")
+        for parts in reading.arrange(scanned):
+            reading.build(c, parts, p)
+        added = c["docs"][before:]
+        evidence.prepare(c, added, folder)
+        for d in added:
+            if not d.get("profile"):
+                cross_audit.enrich_multipage_doc(d)
+        cross_audit.detect_photo_contract_groups(c)
+        _rep(78, "正在提取重点与梳理对话…" if use_ai else "正在提取规则重点…")
+        reading.rank(c, added, use_ai)
+        cues = cross_audit.build_structured_cues(c, use_ai=False)
+        if any(d.get("profile") == "chat" for d in c["docs"]):
+            c["chat_claims"] = chat_summary.summarize(c, use_ai=use_ai, cues=cues)
+            chat_summary.sync_chat_keys(c)
+        if len(c["docs"]) == before:
+            raise ValueError(" / ".join(errors) or "未成功导入任何材料")
+        c["version"] += 1
+        _rep(95, "正在保存案卷…")
+        pth = root / c["id"] / "case.json"
+        tmp = pth.with_suffix(".tmp")
+        tmp.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(pth)
+        return c, errors, before
+
+
+@app.post("/api/import")
+def ingest():
+    cid = request.form.get("id")
+    mode = request.form.get("mode")
+    expected_version = None
+    if cid:
+        c = load(cid)
+        check(c)
+        expected_version = c["version"]
+        if c["demo"] != (mode == "extra"):
+            raise ValueError("模拟案与自选材料请分开导入")
+    else:
+        cid = uuid.uuid4().hex
+        c = dict(
+            id=cid,
+            pack=pack_mod.DEFAULT,
+            demo=mode == "demo",
+            sources=[],
+            docs=[],
+            name=clean(request.form.get("name", "")),
+            brief=reading.bounded(request.form.get("brief", ""), 5000, True),
+            records=[],
+            confirmations=[],
+            custom_facts=[],
+            version=0,
+            created=datetime.now().strftime("%m-%d %H:%M"),
+            exports={},
+            history=[],
+        )
+    if mode in ("demo", "extra"):
+        files = [
+            (fp.name, fp.read_bytes())
+            for fp in sorted((BASE / "samples").glob("*.pdf"))
+            if fp.name.startswith("05") == (mode == "extra")
+        ]
+    else:
+        files = [(Path(f.filename).name, f.read()) for f in request.files.getlist("files")]
+    if not files:
+        raise ValueError("请选择材料")
+    keep = set(request.form.getlist("keep"))
     use_ai = request.form.get("smart") == "1"
-    reading.rank(c, added, use_ai)
-    cues = cross_audit.build_structured_cues(c, use_ai=False)
-    if any(d.get("profile") == "chat" for d in c["docs"]):
-        c["chat_claims"] = chat_summary.summarize(c, use_ai=use_ai, cues=cues)
-        chat_summary.sync_chat_keys(c)
-    if len(c["docs"]) == before:
-        raise ValueError(" / ".join(errors))
-    c["version"] += 1
-    save(c)
-    return {**view(c), "errors": errors}
+    run_async = request.args.get("async") == "1" or request.form.get("async") == "1"
+    root_snapshot = ROOT
+    if run_async:
+        title = f"{'补充材料' if expected_version is not None else '导入新建案卷'}（{len(files)} 个文件）"
+
+        def _work(report):
+            out_c, errs, old_len = _run_ingest_pipeline(
+                root_snapshot, cid, c, files, keep, use_ai, expected_version, report
+            )
+            return dict(cid=out_c["id"], doc_index=old_len, errors=errs, display_name=reading.name(out_c))
+
+        return jobs.submit("import", title, _work, cid=cid), 202
+
+    out_c, errors, _ = _run_ingest_pipeline(root_snapshot, cid, c, files, keep, use_ai, expected_version)
+    return {**view(out_c), "errors": errors}
 
 
 @app.get("/api/<cid>/packet")
@@ -335,40 +409,52 @@ def export_case_facts(cid, fmt):
         abort(404)
     c = load(cid, locate=False)
     stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
+    ver_tag = f"v{c.get('version', 1)}"
     if fmt == "docx":
         data = facts_export.export_docx(c)
-        return send_file(
+        fname = f"{stem}_事实交付稿_{ver_tag}.docx"
+        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
+        resp = send_file(
             BytesIO(data),
             mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            download_name=f"{stem}_事实交付稿.docx",
+            download_name=fname,
             as_attachment=True,
         )
-    if fmt == "html":
+    elif fmt == "html":
         text = facts_export.export_html(c)
-        return send_file(
+        fname = f"{stem}_离线案件看板_{ver_tag}.html"
+        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
+        resp = send_file(
             BytesIO(text.encode("utf-8")),
             mimetype="text/html; charset=utf-8",
-            download_name=f"{stem}_离线案件看板.html",
+            download_name=fname,
             as_attachment=True,
         )
-    text = facts_export.export_md(c)
-    return send_file(
-        BytesIO(text.encode("utf-8")),
-        mimetype="text/markdown; charset=utf-8",
-        download_name=f"{stem}_事实经过.md",
-        as_attachment=True,
-    )
+    else:
+        text = facts_export.export_md(c)
+        fname = f"{stem}_事实经过_{ver_tag}.md"
+        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
+        resp = send_file(
+            BytesIO(text.encode("utf-8")),
+            mimetype="text/markdown; charset=utf-8",
+            download_name=fname,
+            as_attachment=True,
+        )
+    resp.headers["X-Export-Version"] = ver_tag
+    resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
+    return resp
 
 
 @app.post("/api/<cid>/decision")
 def save_decision(cid):
-    c = load(cid, locate=False)
-    check(c)
-    body = request.get_json(silent=True) or {}
-    decisions.apply_decision(c, body)
-    c["version"] += 1
-    save(c)
-    return view(c)
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        check(c)
+        body = request.get_json(silent=True) or {}
+        decisions.apply_decision(c, body)
+        c["version"] += 1
+        save(c)
+        return view(c)
 
 
 @app.post("/api/<cid>/reorganize")
@@ -378,7 +464,19 @@ def reorganize_endpoint(cid):
     body = request.get_json(silent=True) or {}
     use_ai = bool(body.get("use_ai", True))
     label = clean(body.get("label", ""))[:20]
-    new_case, _ = reorganize.reorganize_case(ROOT, cid, use_ai=use_ai, label=label)
+    run_async = request.args.get("async") == "1" or bool(body.get("async"))
+    root_snapshot = ROOT
+    if run_async:
+        title = f"重新整理「{reading.name(c)[:18]}」" + ("（含本地 AI）" if use_ai else "（规则模式）")
+
+        def _work(report):
+            report(10, "正在创建隔离副本并复用原件…")
+            new_case, _ = reorganize.reorganize_case(root_snapshot, cid, use_ai=use_ai, label=label)
+            report(98, "正在保存改前后对比…")
+            return dict(cid=new_case["id"], route="diff", display_name=reading.name(new_case))
+
+        return jobs.submit("reorganize", title, _work, cid=cid), 202
+    new_case, _ = reorganize.reorganize_case(root_snapshot, cid, use_ai=use_ai, label=label)
     return view(new_case)
 
 
@@ -446,13 +544,21 @@ def original(cid, sid):
 
 @app.post("/api/<cid>/reading")
 def revise(cid):
-    c = load(cid)
-    check(c)
-    reading.apply(c, request.json or {}, get_pack(c), validate_amount)
-    c["version"] += 1
-    result = view(c)
-    save(c)
-    return result
+    with _case_lock(cid):
+        c = load(cid)
+        check(c)
+        body = request.json or {}
+        reading.apply(c, body, get_pack(c), validate_amount)
+        if (
+            body.get("op") in ("split", "merge", "ocr", "meta")
+            and isinstance(c.get("case_facts"), dict)
+            and c["case_facts"].get("facts")
+        ):
+            case_facts.rebind_case_facts(c)
+        c["version"] += 1
+        result = view(c)
+        save(c)
+        return result
 
 
 @app.post("/api/<cid>/review/<eid>")
@@ -597,4 +703,4 @@ def export(cid, kind):
 
 
 if __name__ == "__main__":
-    app.run("127.0.0.1", port=PORT, threaded=False)
+    app.run("127.0.0.1", port=PORT, threaded=True)
