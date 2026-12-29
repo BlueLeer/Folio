@@ -1108,7 +1108,7 @@ def audit(c):
     facts = defaultdict(list)
     links = list(case_facts.audit_entries(c))
     for d in c["docs"]:
-        for it in d["items"]:
+        for it in d.get("items") or []:
             if it.get("code"):
                 facts[it["code"].split(":")[0]].append((d, it))
 

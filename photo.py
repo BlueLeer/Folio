@@ -125,14 +125,50 @@ def fuse(doc, result):
             and score > (s.get("score") or 0) + 0.1
         ):
             replace(s, text, score)
+    blind_regions = list(doc.get("blind_regions") or [])
+
+    def _add_blind(idx_j, alt_item, reason):
+        box = alt_item.get("box")
+        if not (isinstance(box, (list, tuple)) and len(box) == 4 and box[2] > 0 and box[3] > 0):
+            return
+        # 若该框已被高置信度且有完整文字的 span 覆盖，则不误报为盲区
+        if any(
+            s.get("box")
+            and overlap(s["box"], box) > 0.55
+            and (s.get("score") is None or s.get("score") >= 0.72)
+            and len(str(s.get("text") or "").strip()) >= 3
+            for s in lines
+        ):
+            return
+        if any(overlap(b.get("box") or [0, 0, 0, 0], box) > 0.65 for b in blind_regions):
+            return
+        blind_regions.append(
+            dict(
+                id=f"BR-{doc['id']}-{idx_j}",
+                page=int(alt_item.get("page") or 0),
+                box=[float(v) for v in box],
+                raw_text=str(alt_item.get("text") or "").strip(),
+                score=float(alt_item.get("score") or 0.0),
+                reason=reason,
+                engine="paddle-ocr-v6-det",
+            )
+        )
+
     for j, alt in enumerate(detected):
-        text = alt["text"]
-        if alt.get("score", 0) < 0.72 or len(text) < 3:
+        text = str(alt.get("text") or "")
+        score = float(alt.get("score") or 0.0)
+        if score < 0.72 or len(text.strip()) < 3:
+            _add_blind(
+                j,
+                alt,
+                "OCR 检出疑似手写/模糊区域但未识别出可靠文字" if not text.strip() else f"OCR 检出低置信度/过短区域（{text.strip()[:12]}，score={score:.2f}）",
+            )
             continue
         if not (
             re.search(r"[一-鿿]{2,}", text)
             or re.search(r"20[0-9]{2}年[0-9]{1,2}月[0-9]{1,2}日", text)
         ):
+            _add_blind(j, alt, f"OCR 检出非标准文字区域（{text.strip()[:12]}）")
             continue
         near = [s for s in lines if s.get("box") and overlap(s["box"], alt["box"]) > 0.48]
         if any("original" in s or text == s["text"] for s in near):
@@ -164,8 +200,10 @@ def fuse(doc, result):
         lines.sort(key=lambda s: 1 - s["box"][0] - s["box"][2] / 2)
     doc["text"][0] = "\n".join(s["text"] for s in lines)
     doc["page_records"][0]["span_count"] = len(lines)
+    if blind_regions:
+        doc["blind_regions"] = blind_regions
     doc["second_pass"] = True
-    doc["second_pass_stats"] = {"reread": len(reread), "detected": len(detected)}
+    doc["second_pass_stats"] = {"reread": len(reread), "detected": len(detected), "blind_regions": len(blind_regions)}
 
 
 def process(docs, root):

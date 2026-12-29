@@ -336,6 +336,11 @@ def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run
         c["reorg_diff"] = diff
 
         if not dry_run:
+            # 继承律师在侧车文件中的人工裁决与审计记录（coverage.json 绑定内容版本，变动项将自动标 stale；exports.json 不继承）
+            for sidecar in ("coverage.json", "ledger.json", "outbound_audit.jsonl"):
+                src_sc = root / cid / sidecar
+                if src_sc.exists():
+                    shutil.copy2(src_sc, stage / sidecar)
             (stage / "case.json").write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
             stage.rename(root / new_id)
 

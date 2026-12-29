@@ -21,6 +21,8 @@ import re
 from datetime import datetime
 
 from docx import Document
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
 from docx.shared import Mm, Pt
 
 import chat_summary
@@ -37,10 +39,6 @@ EVIDENCE_FORMS = (
     "扫描件/照片（待核原件）",
     "公证书/官方调取件",
     "待核",
-)
-
-_LOADED_GUARD = re.compile(
-    r"违约|恶意|拒不|故意|非法|欺诈|虚假|抵赖|狡辩|无理|已证实|构成工伤|必然|确系|违法解除|合法解除"
 )
 
 # 中国诉讼举证常见编排顺序：主体 → 合同 → 履行/考勤 → 收付款 → 沟通 → 医疗/损害 → 其他
@@ -87,8 +85,8 @@ def _source_summary_multi(case, docs):
 
 
 def _neutral_text(s, limit=120):
+    """仅做空白规范化与长度截断，不再静默删字以免破坏“违约金/违约责任”等合法法律名词。"""
     t = re.sub(r"\s+", " ", str(s or "")).strip()
-    t = _LOADED_GUARD.sub("", t).strip("，。；： ")
     return t[:limit]
 
 
@@ -102,11 +100,12 @@ def _doc_richness(doc):
     return (edited_cnt, len(items), key_cnt, -verify_cnt, txt_len, doc.get("id", ""))
 
 
-def _detect_duplicate_exclusions(case):
+def _detect_duplicate_exclusions(case, *, _audits=None):
     """基于 evidence.audit 中的“疑似重复”线索，自动挑出更完整件，返回 {dup_doc_id: reason}。"""
     docs_by_id = {d["id"]: d for d in case.get("docs") or []}
     dup_map = {}
-    for a in evidence.audit(case):
+    audits = _audits if _audits is not None else evidence.audit(case)
+    for a in audits:
         topic = a.get("topic") or ""
         if "重复" not in topic:
             continue
@@ -136,11 +135,11 @@ def _clean_conv_title(raw_title):
     return t[:20]
 
 
-def suggest_evidence_groups(case):
+def suggest_evidence_groups(case, *, _audits=None):
     """按中国诉讼庭审惯例自动将原始散件聚合成「证据组」，并把疑似重复照片放入待确认剔除池。"""
     docs = list(case.get("docs") or [])
     docs_by_id = {d["id"]: d for d in docs}
-    dup_exclusions = _detect_duplicate_exclusions(case)
+    dup_exclusions = _detect_duplicate_exclusions(case, _audits=_audits)
     assigned = set(dup_exclusions.keys())
     groups = []
 
@@ -240,7 +239,7 @@ def suggest_evidence_groups(case):
     return groups, excluded
 
 
-def _resolve_groups_state(case):
+def _resolve_groups_state(case, *, _audits=None):
     """返回当前生效的 (groups_spec, excluded_spec, is_custom)，确保新增材料永不静默丢失。"""
     docs_by_id = {d["id"]: d for d in case.get("docs") or []}
     custom_groups = case.get("evidence_groups")
@@ -290,7 +289,7 @@ def _resolve_groups_state(case):
                 )
         return groups, excluded, True
 
-    groups, excluded = suggest_evidence_groups(case)
+    groups, excluded = suggest_evidence_groups(case, _audits=_audits)
     # 兼容旧版单件 evidence_meta（如曾对某单件编辑过形态/证明目的/剔除）
     meta_map = case.get("evidence_meta") if isinstance(case.get("evidence_meta"), dict) else {}
     if meta_map:
@@ -372,7 +371,7 @@ def _default_group_purpose(title, docs, linked_facts):
     return f"反映《{title}》原件记载内容（待律师核定具体证明目的）。"
 
 
-def build_evidence_list(case):
+def build_evidence_list(case, *, _dv=None, _audits=None):
     """构造新版「分组式通用证据目录」视图模型（兼容有/无 case_facts，支持律师自由编组）。"""
     docs_by_id = {d["id"]: d for d in case.get("docs") or []}
     cf = case.get("case_facts") if isinstance(case.get("case_facts"), dict) else {}
@@ -399,7 +398,7 @@ def build_evidence_list(case):
                     )
                 )
 
-    dv = decisions.reconcile(case)
+    dv = _dv if _dv is not None else decisions.reconcile(case)
     unresolved_docs = set()
     for t in dv["targets"]:
         dec = t.get("decision")
@@ -411,7 +410,7 @@ def build_evidence_list(case):
                 if tg.get("doc"):
                     unresolved_docs.add(tg["doc"])
 
-    groups_spec, excluded_spec, is_custom = _resolve_groups_state(case)
+    groups_spec, excluded_spec, is_custom = _resolve_groups_state(case, _audits=_audits)
 
     rows = []
     seq = 0
@@ -551,11 +550,11 @@ def _client_question_for_conflict(t):
     return f"请核实「{topic}」相关情况：{t.get('text', '')[:100]}"
 
 
-def build_internal_brief(case):
+def build_internal_brief(case, *, _ev=None, _dv=None, _audits=None):
     """构造「内部核验底稿与补证清单」（仅内部使用，绝不混入对外证据目录）。"""
-    ev = build_evidence_list(case)
-    dv = decisions.reconcile(case)
-    audits = evidence.audit(case)
+    dv = _dv if _dv is not None else decisions.reconcile(case)
+    ev = _ev if _ev is not None else build_evidence_list(case, _dv=dv)
+    audits = _audits if _audits is not None else evidence.audit(case)
     cf = case.get("case_facts") if isinstance(case.get("case_facts"), dict) else {}
     gap_checks = case.get("gap_checks") if isinstance(case.get("gap_checks"), dict) else {}
     custom_gaps = case.get("custom_gaps") if isinstance(case.get("custom_gaps"), list) else []
@@ -749,12 +748,20 @@ def build_internal_brief(case):
     )
 
 
-def deliverable_fingerprint(case, kind):
-    """计算新版《证据目录》或《内部核验底稿》的确定性 16 位内容指纹。"""
+def deliverable_fingerprint(case, kind, *, _base=None, case_dir=None):
+    """计算新版《证据目录》《内部核验底稿》或《委托人补证清单》的确定性 16 位内容指纹（经由统一快照层）。"""
+    import snapshot
+
+    base = _base if _base is not None else snapshot.build_shared_base(case, case_dir=case_dir)
     if kind == "evidence":
-        m = build_evidence_list(case)
+        snap = snapshot.resolve_case_snapshot(case, audience="external", _base=base)
+        ev_full = base["ev"]
+        m = snap["evidence"]
         canonical = dict(
             case_name=m["case_name"],
+            included_doc_revs=snap["included_doc_revs"],
+            included_decision_states=snap["included_decision_states"],
+            ledger_fp=snap["ledger_fp"],
             rows=[
                 dict(
                     gid=r["gid"],
@@ -767,17 +774,19 @@ def deliverable_fingerprint(case, kind):
                     form=r["form"],
                     purpose=r["purpose"],
                     note=r["note"],
-                    excluded=r["excluded"],
                     needs_review=r["needs_review"],
                 )
                 for r in m["rows"]
             ],
-            excluded_pool=[e["doc_id"] for e in m["excluded_pool"]],
+            excluded_pool=[e["doc_id"] for e in ev_full["excluded_pool"]],
         )
     elif kind == "internal":
-        m = build_internal_brief(case)
+        snap = snapshot.resolve_case_snapshot(case, audience="internal", _base=base)
+        m = snap["internal_brief"]
         canonical = dict(
             case_name=m["case_name"],
+            doc_revs=snap["doc_revs"],
+            ledger_fp=snap["ledger"]["fingerprint"],
             summary=m["summary"],
             conflicts=[
                 dict(id=x["id"], topic=x["topic"], text=x["text"], state=x["state"], stale=x["stale"], chosen=x["chosen_label"])
@@ -787,6 +796,21 @@ def deliverable_fingerprint(case, kind):
             doc_issues=[dict(key=x["key"], text=x["text"], reason=x["reason"], kind=x["kind"]) for x in m["doc_issues"]],
             questions=[dict(key=q["key"], q=q["question"], done=q["done"], note=q["note"]) for q in m["client_questions"]],
             excluded=[r["doc_id"] for r in m["excluded_docs"]],
+        )
+    elif kind == "client_checklist":
+        snap = snapshot.resolve_case_snapshot(case, audience="client_checklist", _base=base)
+        canonical = dict(
+            case_name=snap["case_name"],
+            questions=[
+                dict(
+                    key=q["key"],
+                    priority=q["priority"],
+                    category=q["category"],
+                    question=q["question"],
+                    done=q["done"],
+                )
+                for q in snap["questions"]
+            ],
         )
     else:
         raise ValueError(f"未知交付类型: {kind}")
@@ -814,11 +838,36 @@ def _new_a4_doc(title):
     return doc
 
 
-def export_evidence_docx(case):
-    """导出拟对外《证据目录》A4 Word 文档（分组庭审格式，字节级可复现，严格隔离内部信息与剔除副本）。"""
-    m = build_evidence_list(case)
-    fp = deliverable_fingerprint(case, "evidence")
-    included = [r for r in m["rows"] if not r["excluded"]]
+def _style_docx_table(tbl, col_widths_mm):
+    """统一专业律所 Word 表格排版：显式 A4 列宽、墨绿浅底表头、跨页自动重复表头行与清晰字号。"""
+    tbl.autofit = False
+    # 表头行跨页自动重复（tblHeader）+ 墨绿浅底 #E8F3EF + 加粗
+    tr_pr = tbl.rows[0]._tr.get_or_add_trPr()
+    tr_pr.append(OxmlElement("w:tblHeader"))
+    for r_idx, row in enumerate(tbl.rows):
+        for c_idx, cell in enumerate(row.cells):
+            if c_idx < len(col_widths_mm):
+                cell.width = Mm(col_widths_mm[c_idx])
+            if r_idx == 0:
+                tc_pr = cell._tc.get_or_add_tcPr()
+                tc_pr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="E8F3EF"/>'))
+            for para in cell.paragraphs:
+                for run in para.runs:
+                    run.font.name = "Songti SC"
+                    run.font.size = Pt(9.5)
+                    if r_idx == 0:
+                        run.bold = True
+
+
+def export_evidence_docx(case, *, _base=None):
+    """导出拟对外《证据目录》A4 Word 文档（经由 external 白名单快照，分组庭审格式，字节级可复现）。"""
+    import snapshot
+
+    base = _base if _base is not None else snapshot.build_shared_base(case)
+    snap = snapshot.resolve_case_snapshot(case, audience="external", _base=base)
+    m = snap["evidence"]
+    fp = deliverable_fingerprint(case, "evidence", _base=base)
+    included = m["rows"]
     if not included:
         raise ValueError("证据目录中暂无纳入证据组，请先保留至少一组证据")
 
@@ -827,9 +876,10 @@ def export_evidence_docx(case):
     doc.add_paragraph(
         f"案卷名称：{m['case_name']} ｜ 版本：v{m['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 共 {len(included)} 组证据（合计 {m['included_pages']} 页）"
     )
-    if m["pending_docs"] > 0:
+    gate = snap["pending_gate"]
+    if gate["has_pending_blockers"]:
         doc.add_paragraph(
-            f"【签核前提示】当前仍有 {m['pending_docs']} 组证据存在未完成核对或待辨项，请在正式提交前由承办律师对照原件最终确认并删除本提示行。"
+            f"【签核前提示】当前仍有 {gate['pending_groups']} 组证据待核、{gate['unresolved_conflicts']} 项待裁决分歧、{gate['stale_decisions']} 项过期裁决，请在正式提交前由承办律师对照原件最终确认并删除本提示行。"
         )
 
     tbl = doc.add_table(rows=1, cols=6)
@@ -853,6 +903,7 @@ def export_evidence_docx(case):
             remark_bits.append("待律师核对原件")
         row[5].text = "；".join(remark_bits)
 
+    _style_docx_table(tbl, [18, 30, 32, 24, 42, 20])
     doc.add_paragraph("")
     doc.add_paragraph("提交人：________________        日期：______年____月____日")
     doc.add_paragraph(
@@ -864,10 +915,14 @@ def export_evidence_docx(case):
     return facts_export._normalize_docx_zip(buf.getvalue())
 
 
-def export_internal_docx(case):
-    """导出《内部核验底稿与补证清单》A4 Word 文档（与对外稿物理分离，字节级可复现）。"""
-    m = build_internal_brief(case)
-    fp = deliverable_fingerprint(case, "internal")
+def export_internal_docx(case, *, _base=None):
+    """导出《内部核验底稿与补证清单》A4 Word 文档（经由 internal 快照，与对外稿物理分离，字节级可复现）。"""
+    import snapshot
+
+    base = _base if _base is not None else snapshot.build_shared_base(case)
+    snap = snapshot.resolve_case_snapshot(case, audience="internal", _base=base)
+    m = snap["internal_brief"]
+    fp = deliverable_fingerprint(case, "internal", _base=base)
     s = m["summary"]
 
     doc = _new_a4_doc(f"{m['case_name']} · 内部核验底稿与补证清单")
@@ -927,6 +982,37 @@ def export_internal_docx(case):
             doc.add_paragraph(
                 f"• {ex['doc_id']} · {ex['title']}（{ex['pages']} 页）" + (f" — {ex['reason']}" if ex.get("reason") else "")
             )
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return facts_export._normalize_docx_zip(buf.getvalue())
+
+
+def export_client_checklist_docx(case, *, _base=None):
+    """导出拟发委托人的《补证核实清单》A4 Word 文档（经由 client_checklist 白名单快照，严禁夹带律师内部备注与冲突策略）。"""
+    import snapshot
+
+    base = _base if _base is not None else snapshot.build_shared_base(case)
+    snap = snapshot.resolve_case_snapshot(case, audience="client_checklist", _base=base)
+    fp = deliverable_fingerprint(case, "client_checklist", _base=base)
+    s = snap["summary"]
+
+    doc = _new_a4_doc(f"{snap['case_name']} · 委托人补证核实清单")
+    doc.add_heading("补证核实清单", level=1)
+    doc.add_paragraph(
+        f"案卷名称：{snap['case_name']} ｜ 版本：v{snap['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 待核实 {s['pending']} 项（优先 {s['high_priority']} 项）"
+    )
+    doc.add_paragraph("请您协助核对以下事项，并尽量提供清晰原件照片、完整原始载体或补充说明：")
+
+    if not snap["questions"]:
+        doc.add_paragraph("当前暂无需补充核实的事项。")
+    else:
+        for idx, q in enumerate(snap["questions"], 1):
+            mark = "【已核实】" if q["done"] else ("【优先】" if q["priority"] == "high" else "【常规】")
+            doc.add_paragraph(f"{idx}. {mark}[{q['category']}] {q['question']}")
+
+    doc.add_paragraph("")
+    doc.add_paragraph("（本清单由承办律师根据现有材料整理，请按序回复或补充相应材料原件/清晰扫描件。）")
 
     buf = io.BytesIO()
     doc.save(buf)

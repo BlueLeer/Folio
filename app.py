@@ -11,14 +11,18 @@ import reading
 import evidence
 import case_facts
 import chat_summary
+import coverage
 import cross_audit
 import decisions
 import deliverables
+import drafts
 import facts_cli
 import facts_export
 import jobs
+import ledger
 import llm_bridge
 import reorganize
+import snapshot
 import shutil
 
 os.umask(0o077)
@@ -129,30 +133,48 @@ def view(c):
     p = get_pack(c)
     graph = skeleton.summarize(c, p)
     case_dir = ROOT / c["id"]
-    ev_list = deliverables.build_evidence_list(c)
-    int_brief = deliverables.build_internal_brief(c)
+    base = snapshot.build_shared_base(c, case_dir=case_dir)
+    ev_list = base["ev"]
+    int_brief = base["ib"]
     ev_st = facts_export.export_status(
-        case_dir, c, kind="evidence", cur_fp=deliverables.deliverable_fingerprint(c, "evidence")
+        case_dir, c, kind="evidence", cur_fp=deliverables.deliverable_fingerprint(c, "evidence", _base=base)
     )
     int_st = facts_export.export_status(
-        case_dir, c, kind="internal", cur_fp=deliverables.deliverable_fingerprint(c, "internal")
+        case_dir, c, kind="internal", cur_fp=deliverables.deliverable_fingerprint(c, "internal", _base=base)
     )
-    facts_st = facts_export.export_status(case_dir, c, kind="facts")
+    cli_st = facts_export.export_status(
+        case_dir, c, kind="client_checklist", cur_fp=deliverables.deliverable_fingerprint(c, "client_checklist", _base=base)
+    )
+    draft_st = facts_export.export_status(
+        case_dir, c, kind="draft", cur_fp=drafts.draft_fingerprint(c, case_dir=case_dir, _base=base)
+    )
+    facts_st = facts_export.export_status(
+        case_dir,
+        c,
+        kind="facts",
+        cur_fp=facts_export.facts_fingerprint(c, _model=base["dm"], _doc_revs=base["doc_revs"], _ledger_fp=base["led"]["fingerprint"]),
+    )
     return {
         **c,
         **graph,
-        "checks": evidence.audit(c),
-        "decision_view": decisions.reconcile(c),
-        "facts_delivery": facts_export.build_delivery_model(c),
+        "checks": base["audits"],
+        "decision_view": base["dv"],
+        "facts_delivery": base["dm"],
+        "coverage": base["cov"],
+        "ledger": base["led"],
         "facts_export_status": facts_st,
+        "snapshot_revision": base["revision"],
         "deliverables": {
             "evidence": ev_list,
             "internal": int_brief,
+            "client_checklist": snapshot.resolve_case_snapshot(c, audience="client_checklist", _base=base),
             "export_status": {
                 "evidence": ev_st,
                 "internal": int_st,
+                "client_checklist": cli_st,
+                "draft": draft_st,
                 "facts": facts_st,
-                "any_stale": bool(ev_st["is_stale"] or int_st["is_stale"]),
+                "any_stale": bool(ev_st["is_stale"] or int_st["is_stale"] or cli_st["is_stale"] or draft_st["is_stale"]),
             },
         },
         "display_name": reading.name(c),
@@ -424,46 +446,123 @@ def import_or_run_facts(cid):
     return {**view(out_case), "verify_report": report}
 
 
-@app.get("/api/<cid>/facts/export/<fmt>")
-def export_case_facts(cid, fmt):
-    if fmt not in ("docx", "html", "md"):
-        abort(404)
-    c = load(cid, locate=False)
-    stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
-    ver_tag = f"v{c.get('version', 1)}"
-    if fmt == "docx":
-        data = facts_export.export_docx(c)
-        fname = f"{stem}_事实交付稿_{ver_tag}.docx"
-        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
+@app.get("/api/<cid>/snapshot")
+def get_case_snapshot(cid):
+    audience = (request.args.get("audience") or "internal").strip()
+    if audience not in snapshot.AUDIENCES:
+        return {"error": f"不支持的受众参数: {audience}"}, 400
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        return snapshot.resolve_case_snapshot(c, audience=audience, case_dir=ROOT / cid)
+
+
+@app.get("/api/<cid>/coverage")
+def get_case_coverage(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        return coverage.build_coverage_ledger(c, case_dir=ROOT / cid)
+
+
+@app.post("/api/<cid>/coverage")
+def update_case_coverage(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        check(c)
+        body = request.get_json(silent=True) or {}
+        return coverage.apply_coverage_action(c, body, case_dir=ROOT / cid)
+
+
+@app.get("/api/<cid>/ledger")
+def get_case_ledger(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        return ledger.build_ledger(c, case_dir=ROOT / cid)
+
+
+@app.post("/api/<cid>/ledger")
+def update_case_ledger(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        check(c)
+        body = request.get_json(silent=True) or {}
+        return ledger.apply_ledger_op(c, body, case_dir=ROOT / cid)
+
+
+@app.get("/api/<cid>/issues")
+def get_case_issues(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        return drafts.build_issue_table(c, case_dir=ROOT / cid)
+
+
+@app.get("/api/<cid>/draft/export/docx")
+def export_sales_draft(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        case_dir = ROOT / cid
+        base = snapshot.build_shared_base(c, case_dir=case_dir)
+        stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
+        ver_tag = f"v{c.get('version', 1)}"
+        data = drafts.export_sales_draft_docx(c, case_dir=case_dir, _base=base)
+        fname = f"{stem}_起诉状初稿_{ver_tag}.docx"
+        fp = drafts.draft_fingerprint(c, case_dir=case_dir, _base=base)
+        rec = facts_export.record_export(case_dir, c, "docx", fname, kind="draft", fp=fp)
         resp = send_file(
             BytesIO(data),
             mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             download_name=fname,
             as_attachment=True,
         )
-    elif fmt == "html":
-        text = facts_export.export_html(c)
-        fname = f"{stem}_离线案件看板_{ver_tag}.html"
-        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
-        resp = send_file(
-            BytesIO(text.encode("utf-8")),
-            mimetype="text/html; charset=utf-8",
-            download_name=fname,
-            as_attachment=True,
-        )
-    else:
-        text = facts_export.export_md(c)
-        fname = f"{stem}_事实经过_{ver_tag}.md"
-        rec = facts_export.record_export(ROOT / cid, c, fmt, fname)
-        resp = send_file(
-            BytesIO(text.encode("utf-8")),
-            mimetype="text/markdown; charset=utf-8",
-            download_name=fname,
-            as_attachment=True,
-        )
-    resp.headers["X-Export-Version"] = ver_tag
-    resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
-    return resp
+        resp.headers["X-Export-Version"] = ver_tag
+        resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
+        resp.headers["X-Snapshot-Revision"] = base["revision"]
+        return resp
+
+
+@app.get("/api/<cid>/facts/export/<fmt>")
+def export_case_facts(cid, fmt):
+    if fmt not in ("docx", "html", "md"):
+        abort(404)
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        base = snapshot.build_shared_base(c, case_dir=ROOT / cid)
+        stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
+        ver_tag = f"v{c.get('version', 1)}"
+        fp = facts_export.facts_fingerprint(c, _model=base["dm"], _doc_revs=base["doc_revs"], _ledger_fp=base["led"]["fingerprint"])
+        if fmt == "docx":
+            data = facts_export.export_docx(c, _base=base)
+            fname = f"{stem}_事实交付稿_{ver_tag}.docx"
+            rec = facts_export.record_export(ROOT / cid, c, fmt, fname, fp=fp)
+            resp = send_file(
+                BytesIO(data),
+                mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                download_name=fname,
+                as_attachment=True,
+            )
+        elif fmt == "html":
+            text = facts_export.export_html(c, _base=base)
+            fname = f"{stem}_离线案件看板_{ver_tag}.html"
+            rec = facts_export.record_export(ROOT / cid, c, fmt, fname, fp=fp)
+            resp = send_file(
+                BytesIO(text.encode("utf-8")),
+                mimetype="text/html; charset=utf-8",
+                download_name=fname,
+                as_attachment=True,
+            )
+        else:
+            text = facts_export.export_md(c, _base=base)
+            fname = f"{stem}_事实经过_{ver_tag}.md"
+            rec = facts_export.record_export(ROOT / cid, c, fmt, fname, fp=fp)
+            resp = send_file(
+                BytesIO(text.encode("utf-8")),
+                mimetype="text/markdown; charset=utf-8",
+                download_name=fname,
+                as_attachment=True,
+            )
+        resp.headers["X-Export-Version"] = ver_tag
+        resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
+        resp.headers["X-Snapshot-Revision"] = base["revision"]
+        return resp
 
 
 @app.post("/api/<cid>/deliverables")
@@ -480,28 +579,34 @@ def update_deliverables(cid):
 
 @app.get("/api/<cid>/deliverables/export/<kind>")
 def export_deliverable(cid, kind):
-    if kind not in ("evidence", "internal"):
+    if kind not in ("evidence", "internal", "client_checklist"):
         abort(404)
-    c = load(cid, locate=False)
-    stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
-    ver_tag = f"v{c.get('version', 1)}"
-    if kind == "evidence":
-        data = deliverables.export_evidence_docx(c)
-        fname = f"{stem}_证据目录_{ver_tag}.docx"
-    else:
-        data = deliverables.export_internal_docx(c)
-        fname = f"{stem}_内部核验底稿与补证清单_{ver_tag}.docx"
-    fp = deliverables.deliverable_fingerprint(c, kind)
-    rec = facts_export.record_export(ROOT / cid, c, "docx", fname, kind=kind, fp=fp)
-    resp = send_file(
-        BytesIO(data),
-        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        download_name=fname,
-        as_attachment=True,
-    )
-    resp.headers["X-Export-Version"] = ver_tag
-    resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
-    return resp
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        base = snapshot.build_shared_base(c, case_dir=ROOT / cid)
+        stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
+        ver_tag = f"v{c.get('version', 1)}"
+        if kind == "evidence":
+            data = deliverables.export_evidence_docx(c, _base=base)
+            fname = f"{stem}_证据目录_{ver_tag}.docx"
+        elif kind == "internal":
+            data = deliverables.export_internal_docx(c, _base=base)
+            fname = f"{stem}_内部核验底稿与补证清单_{ver_tag}.docx"
+        else:
+            data = deliverables.export_client_checklist_docx(c, _base=base)
+            fname = f"{stem}_委托人补证核实清单_{ver_tag}.docx"
+        fp = deliverables.deliverable_fingerprint(c, kind, _base=base)
+        rec = facts_export.record_export(ROOT / cid, c, "docx", fname, kind=kind, fp=fp)
+        resp = send_file(
+            BytesIO(data),
+            mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            download_name=fname,
+            as_attachment=True,
+        )
+        resp.headers["X-Export-Version"] = ver_tag
+        resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
+        resp.headers["X-Snapshot-Revision"] = base["revision"]
+        return resp
 
 
 @app.post("/api/<cid>/decision")

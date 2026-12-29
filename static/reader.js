@@ -77,7 +77,7 @@ function toast(t) {
 }
 function close() {
   document.body.append($('#toast'))
-  modal.classList.remove('audit', 'wide-modal')
+  modal.classList.remove('audit', 'wide-modal', 'issues-modal')
   modal.close()
   modal.innerHTML = ''
 }
@@ -564,7 +564,14 @@ function reviewTools() {
   const delivStale = c.deliverables?.export_status?.any_stale
     ? '<em class="stale-dot" title="目录或底稿导出后已有改动，请重新导出">旧稿过期</em>'
     : ''
+  const covActive = c.coverage?.queue_summary?.active_total || 0
+  const dupPending = c.ledger?.summary?.duplicate_candidates_pending || 0
+  const issueBadge = covActive + dupPending
+  const draftStale = c.deliverables?.export_status?.draft?.is_stale
+    ? '<em class="stale-dot" title="起诉状初稿导出后已有变动，请重新导出">旧稿过期</em>'
+    : ''
   return (
+    btn('issues', '争点核验' + (issueBadge ? ' <em>' + issueBadge + '</em>' : '') + draftStale, 'outline') +
     btn('deliverables', '证据目录' + (delivCount ? ' <em>' + delivCount + '</em>' : '') + delivStale, 'outline') +
     btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline') +
     (hasLayout
@@ -801,6 +808,8 @@ function renderDeliverablesModal() {
   } else {
     const blocks = [
       ['对外《证据目录》', est.evidence, 'dldeliv:evidence', '导出证据目录 (.docx)'],
+      ['拟发委托人《补证核实清单》', est.client_checklist, 'dldeliv:client_checklist', '导出委托人清单 (.docx)'],
+      ['买卖合同《起诉状初稿》', est.draft, 'dldraft', '导出起诉状初稿 (.docx)'],
       ['内部《核验底稿与补证清单》', est.internal, 'dldeliv:internal', '导出内部底稿 (.docx)'],
       ['《全案事实交付稿》', est.facts, 'dlfacts:docx', '导出全案事实 (.docx)'],
     ]
@@ -1183,8 +1192,10 @@ Object.assign(actions, {
     const foot =
       delivTab === 'evidence'
         ? btn('dldeliv:evidence', '导出对外《证据目录》(.docx)', 'solid tiny') +
+          btn('dldeliv:client_checklist', '导出委托人清单 (.docx)', 'outline tiny') +
           btn('dldeliv:internal', '导出内部底稿 (.docx)', 'outline tiny')
         : btn('dldeliv:internal', '导出《内部核验底稿》(.docx)', 'solid tiny') +
+          btn('dldeliv:client_checklist', '导出委托人清单 (.docx)', 'outline tiny') +
           btn('dldeliv:evidence', '导出证据目录 (.docx)', 'outline tiny')
     dialog('证据目录与内部核验底稿（理卷 · Folio）', renderDeliverablesModal(), foot)
     modal.classList.add('audit', 'wide-modal')
@@ -2109,6 +2120,481 @@ document.addEventListener('click', async (e) => {
   } finally {
     submitting = false
   }
+})
+let issueData = null
+let issueTab = 'table'
+let issueFilter = 'all'
+let covLayerFilter = 'all'
+let issueScrollTop = 0
+let issueRefStore = []
+let issuePreview = { mode: 'empty', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: '' }
+
+function regIssueRef(ref) {
+  const idx = issueRefStore.length
+  issueRefStore.push(ref)
+  return idx
+}
+
+function renderIssuePreviewHtml() {
+  if (!issueData) return '<div class="issue-empty">加载争点核验数据中…</div>'
+  if (issuePreview.mode === 'dedup') {
+    const pair = (issueData.dedup_pairs || []).find((p) => p.pair_key === issuePreview.pairKey)
+    if (!pair) return '<div class="issue-empty">未找到该疑似重复凭证对。</div>'
+    const vs = pair.voucher_details || []
+    const cards = vs
+      .map((v, i) => {
+        const refIdx = regIssueRef(v.source_ref)
+        return `<div class="dedup-card">
+          <div class="line"><strong>凭证 ${i + 1} · ${esc(v.doc_title)}</strong><span class="pill">${esc(v.doc)} P${v.page + 1}</span></div>
+          <dl class="dedup-kv">
+            <dt>金额</dt><dd><b>${esc(v.amount_yuan)} 元</b></dd>
+            <dt>日期</dt><dd>${esc(v.occurred_at || '未载明')}</dd>
+            <dt>银行参考号</dt><dd><code>${esc(v.bank_reference)}</code></dd>
+            <dt>对方户名</dt><dd>${esc(v.counterparty)}</dd>
+          </dl>
+          <p class="dedup-quote">「${esc(v.quote)}」</p>
+          ${btn('issueref:' + refIdx + ':1', '展开该凭证原图', 'outline tiny')}
+        </div>`
+      })
+      .join('')
+    return `<div class="issue-drawer">
+      <div class="line"><h4>双凭证并排对账（${pair.match_strength === 'strong' ? '强匹配·同参考号' : '弱匹配·同日同额'}）</h4><span class="pill">${esc(pair.status)}</span></div>
+      <p class="hint">${esc(pair.reason)}</p>
+      <div class="dedup-grid">${cards}</div>
+      <label class="small-lbl">核对说明（仅留存本地审计流水）<input id="dedupReason" placeholder="例如：同流水号一笔款 / 银行分两笔入账" value="${esc(pair.decision_reason || '')}"></label>
+      <div class="line wrap">
+        ${btn('pairdec:' + pair.pair_key + ':same_tx', '确认为同一笔交易（只计一次）', 'solid tiny')}
+        ${btn('pairdec:' + pair.pair_key + ':separate_tx', '确认为两笔独立交易', 'outline tiny')}
+        ${btn('pairdec:' + pair.pair_key + ':pending', '信息不足，保留待核', 'plain tiny')}
+      </div>
+    </div>`
+  }
+  if (issuePreview.mode === 'alloc') {
+    const tx = (issueData.transactions || []).find((t) => t.transaction_id === issuePreview.txId)
+    if (!tx) return '<div class="issue-empty">未找到该笔交易记录。</div>'
+    const curAllocs = (issueData.allocations || []).filter((a) => a.transaction_id === tx.transaction_id)
+    const obOpts = (issueData.obligations || [])
+      .map((o) => `<option value="${esc(o.obligation_id)}">${esc(o.title)}（约定 ${esc(o.agreed_yuan)} 元）</option>`)
+      .join('')
+    const allocList = curAllocs
+      .map(
+        (a) =>
+          `<div class="line alloc-row"><span>${esc(a.obligation_title)}：<b>${esc(a.amount_yuan)} 元</b></span>${btn(
+            'rmalloc:' + tx.transaction_id + ':' + a.obligation_id,
+            '移除',
+            'plain tiny',
+          )}</div>`,
+      )
+      .join('')
+    return `<div class="issue-drawer">
+      <div class="line"><h4>跨合同款项分配 · ${esc(tx.transaction_id)}</h4><span class="pill">${esc(tx.amount_yuan)} 元</span></div>
+      <p class="hint">总额守恒校验：已分配 <b>${(tx.allocated_fen / 100).toFixed(2)} 元</b> · 未归属 <b>${(tx.unallocated_fen / 100).toFixed(2)} 元</b>（超额将被系统拦截）。</p>
+      <div class="alloc-list">${allocList || '<p class="hint">尚未分配合同归属。</p>'}</div>
+      ${
+        obOpts
+          ? `<div class="alloc-form">
+              <label class="small-lbl">目标合同/订单<select id="allocOb">${obOpts}</select></label>
+              <label class="small-lbl">本次分配金额（元）<input id="allocAmt" type="number" step="0.01" min="0.01" placeholder="如 30000" value="${(tx.unallocated_fen / 100).toFixed(2)}"></label>
+              <label class="small-lbl">分配说明（选填，仅内部）<input id="allocNote" placeholder="如：买方确认其中2万归属旧订单"></label>
+              ${btn('savealloc:' + tx.transaction_id, '保存分配（校验守恒）', 'solid tiny')}
+            </div>`
+          : '<p class="hint">当前尚无合同义务记录，可先在下方新增一个合同/订单义务。</p>'
+      }
+      <details class="add-ob-box"><summary>+ 新增其他合同/旧订单义务（用于跨合同拆分）</summary>
+        <div class="alloc-form">
+          <label class="small-lbl">订单/合同名称<input id="newObTitle" placeholder="例如：2024年旧订单合同"></label>
+          <label class="small-lbl">约定金额（元）<input id="newObAmt" type="number" step="0.01" min="0.01" placeholder="如 40000"></label>
+          ${btn('addob', '新增合同义务', 'outline tiny')}
+        </div>
+      </details>
+    </div>`
+  }
+  const ref = issueRefStore[issuePreview.refIdx]
+  if (!ref || !ref.doc) {
+    return `<div class="issue-empty">
+      <h4>原图 4 级渐进核验台</h4>
+      <p>点击左侧表格任意「支持来源」「反证／限定」或「核对疑似同笔」，即可在不丢失左表滚动位置与筛选的前提下就地展开：</p>
+      <ol>
+        <li><b>L1 带上下文切片</b>（默认）：自动聚焦目标区域并保留表头/聊天前后轮次</li>
+        <li><b>L2 完整段落 / 表格行 / 聊天轮次</b>：放大展示整段原文</li>
+        <li><b>L3 整页原图</b>：全页视图叠高亮框</li>
+        <li><b>L4 原件前后页</b>：就地翻看上下页并可一键跳转精修 OCR</li>
+      </ol>
+    </div>`
+  }
+  const lv = issuePreview.level || 1
+  const targetDoc = byId(ref.doc)
+  const totalPages = (targetDoc && targetDoc.pages) || ref.total_pages || 1
+  const curPg = Math.max(0, Math.min(totalPages - 1, (ref.page || 0) + (issuePreview.pageOffset || 0)))
+  const rot = targetDoc && targetDoc.refs?.[curPg] ? pageRotation(targetDoc, curPg) : 0
+  const imgUrl = `/api/${c.id}/page/${encodeURIComponent(ref.doc)}/${curPg}?v=${c.version}`
+  const isSamePg = curPg === (ref.page || 0)
+  const hlHtml =
+    isSamePg && ref.regions && ref.regions.length
+      ? ref.regions
+          .map(
+            (b) =>
+              `<span class="issue-hl" style="left:${(b[0] * 100).toFixed(2)}%;top:${(b[1] * 100).toFixed(2)}%;width:${(b[2] * 100).toFixed(2)}%;height:${(b[3] * 100).toFixed(2)}%"></span>`,
+          )
+          .join('')
+      : ''
+  const lvBtns = [
+    [1, 'L1 上下文切片'],
+    [2, 'L2 完整段落'],
+    [3, 'L3 整页'],
+    [4, 'L4 前后页'],
+  ]
+    .map(([k, lbl]) => btn('issuelv:' + k, lbl, lv === k ? 'solid tiny' : 'outline tiny'))
+    .join('')
+  const pagerHtml =
+    lv === 4
+      ? `<div class="line pager-bar">
+          ${btn('issuepg:-1', '← 上一页', 'outline tiny', curPg <= 0)}
+          <span>第 ${curPg + 1} / ${totalPages} 页</span>
+          ${btn('issuepg:1', '下一页 →', 'outline tiny', curPg >= totalPages - 1)}
+        </div>`
+      : ''
+  const ctxHtml =
+    lv <= 2
+      ? `<div class="issue-ctx">
+          ${(ref.context_before || []).map((t) => `<p class="ctx-dim">${esc(t)}</p>`).join('')}
+          ${ref.quote ? `<p class="ctx-hit">「${esc(ref.quote)}」</p>` : ''}
+          ${(ref.context_after || []).map((t) => `<p class="ctx-dim">${esc(t)}</p>`).join('')}
+        </div>`
+      : ''
+  return `<div class="issue-viewer">
+    <div class="line wrap viewer-bar">
+      <strong class="truncate">${esc(ref.doc_title)} · 第 ${curPg + 1} 页${rot ? `（旋转 ${rot}°）` : ''}</strong>
+      <div class="line wrap">${lvBtns}</div>
+    </div>
+    ${pagerHtml}
+    <div class="viewer-frame lv-${lv}" data-lv="${lv}" data-rot="${rot}">
+      <div class="issue-rot-frame">
+        <div class="issue-rot-sheet">
+          <img src="${imgUrl}" alt="${esc(ref.doc_title)} 第 ${curPg + 1} 页" draggable="false">
+          ${hlHtml}
+        </div>
+      </div>
+    </div>
+    ${ctxHtml}
+    <div class="line wrap viewer-foot">
+      ${btn('issuejump:' + issuePreview.refIdx, '跳回主阅卷页精修 OCR', 'outline tiny')}
+    </div>
+  </div>`
+}
+
+function fitIssuePreview() {
+  const frame = $('#issuePreviewPane .viewer-frame')
+  const img = frame?.querySelector('img')
+  const rotFrame = frame?.querySelector('.issue-rot-frame')
+  const sheet = frame?.querySelector('.issue-rot-sheet')
+  if (!frame || !img || !img.naturalWidth || !rotFrame || !sheet) return
+  const lv = +(frame.dataset.lv || 1)
+  const rot = +(frame.dataset.rot || 0)
+  const baseW = Math.max(240, frame.clientWidth - 16)
+  const mul = lv === 1 ? 1.85 : lv === 2 ? 1.32 : 1.0
+  const w = Math.round(baseW * mul)
+  const ratio = img.naturalHeight / img.naturalWidth
+  const sw = rot % 180 ? w / ratio : w
+  const sh = sw * ratio
+  const h = rot % 180 ? sw : sh
+  rotFrame.style.cssText = `width:${Math.round(w)}px;height:${Math.round(h)}px`
+  sheet.style.cssText = `width:${Math.round(sw)}px;height:${Math.round(sh)}px;transform:translate(-50%,-50%) rotate(${rot}deg)`
+  const hl = frame.querySelector('.issue-hl')
+  if (hl && lv <= 2) {
+    const fr = frame.getBoundingClientRect()
+    const hr = hl.getBoundingClientRect()
+    frame.scrollBy({
+      left: hr.left + hr.width / 2 - (fr.left + fr.width / 2),
+      top: hr.top + hr.height / 2 - (fr.top + fr.height / 2),
+      behavior: 'auto',
+    })
+  } else {
+    frame.scrollTo(0, 0)
+  }
+}
+
+function bindIssuePreviewImg() {
+  const img = $('#issuePreviewPane .viewer-frame img')
+  if (!img) return
+  if (img.complete && img.naturalWidth) fitIssuePreview()
+  else img.onload = fitIssuePreview
+}
+
+function refreshIssuePreviewOnly() {
+  const pane = $('#issuePreviewPane')
+  if (pane) {
+    pane.innerHTML = renderIssuePreviewHtml()
+    bindIssuePreviewImg()
+  }
+}
+
+function renderIssuesModal() {
+  issueRefStore = []
+  if (!issueData) return '<p>正在加载争点核验表…</p>'
+  const sum = issueData.summary || {}
+  const lsum = issueData.ledger_summary || {}
+  const cov = issueData.coverage || { layers: {}, queue_summary: {}, exceptions: [] }
+  const estDraft = c.deliverables?.export_status?.draft
+
+  const tabsHtml = `<div class="f-tabs">
+    ${btn('issuetab:table', `争点核验表（${sum.total_rows || 0}）`, issueTab === 'table' ? 'solid tiny' : 'outline tiny')}
+    ${btn('issuetab:exceptions', `统一异常队列（${sum.coverage_exceptions || 0}${sum.coverage_stale ? ' · 过期 ' + sum.coverage_stale : ''}）`, issueTab === 'exceptions' ? 'solid tiny' : 'outline tiny')}
+  </div>`
+
+  const ledgerStrip = `<div class="ledger-strip">
+    <span>已确认净实付：<b>${esc(lsum.confirmed_net_paid_yuan || '0.00')}</b></span>
+    <span>已分配：<b>${esc(lsum.total_allocated_yuan || '0.00')} 元</b></span>
+    <span>未归属：<b>${esc(lsum.total_unallocated_yuan || '0.00')} 元</b></span>
+    <span>隔离单方自述：<b>${esc(lsum.stmt_only_claimed_yuan || '0.00')} 元</b></span>
+    ${
+      lsum.duplicate_candidates_pending
+        ? `<span class="badge-warn">待裁决疑似重复凭证：${lsum.duplicate_candidates_pending} 组</span>`
+        : '<span class="badge-ok">重复凭证已清零</span>'
+    }
+  </div>`
+
+  let leftHtml = ''
+  if (issueTab === 'table') {
+    const filterBtns = [
+      ['all', '全部争点'],
+      ...(issueData.issues || []).map((g) => [g.issue_id, `${g.issue_id} ${g.title} (${g.row_count})`]),
+    ]
+      .map(([k, lbl]) => btn('issueflt:' + k, lbl, issueFilter === k ? 'solid tiny' : 'plain tiny'))
+      .join('')
+    const rows = (issueData.rows || []).filter((r) => issueFilter === 'all' || r.issue_id === issueFilter)
+    const trs = rows
+      .map((r) => {
+        const supHtml = (r.support_refs || [])
+          .map((sr) => btn('issueref:' + regIssueRef(sr) + ':1', esc(sr.label), 'anchor tiny'))
+          .join(' ')
+        const cntHtml = (r.counter_items || [])
+          .map((ci) => {
+            if (ci.kind === 'duplicate_candidate') {
+              return `<div class="cnt-item warn">${esc(ci.text)} ${btn('issuededup:' + ci.pair_key, '并排对账', 'solid tiny')}</div>`
+            }
+            const refBtn = ci.source_ref ? ' ' + btn('issueref:' + regIssueRef(ci.source_ref) + ':1', '看原图', 'anchor tiny') : ''
+            return `<div class="cnt-item">${esc(ci.text)}${refBtn}</div>`
+          })
+          .join('')
+        const actHtml =
+          r.transaction_id && r.direction !== 'refund' && r.status !== 'pending_dedup'
+            ? btn('issuealloc:' + r.transaction_id, '分配归属', 'outline tiny')
+            : r.pair_key
+            ? btn('issuededup:' + r.pair_key, '核对同笔', 'solid tiny')
+            : ''
+        return `<tr>
+          <td><span class="pill">${esc(r.issue_id)}</span><br><small>${esc(r.issue_title)}</small></td>
+          <td>${esc(r.proposition)}</td>
+          <td><span class="kind-tag k-${esc(r.fact_kind)}">${esc(r.fact_kind_label)}</span></td>
+          <td>${supHtml || '<small>—</small>'}</td>
+          <td>${cntHtml || '<small class="muted">暂无反证/限定</small>'}</td>
+          <td><span class="st-tag st-${esc(r.status)}">${esc(r.status_label)}</span>${actHtml ? '<div class="mt4">' + actHtml + '</div>' : ''}</td>
+        </tr>`
+      })
+      .join('')
+    leftHtml = `<div class="line wrap issue-filters">${filterBtns}</div>
+      <div class="issue-table-wrap">
+        <table class="issue-tbl">
+          <thead><tr><th>争点</th><th>待核命题</th><th>性质</th><th>支持来源</th><th>反证／限定</th><th>处理状态</th></tr></thead>
+          <tbody>${trs || '<tr><td colspan="6">当前筛选下暂无核验行。</td></tr>'}</tbody>
+        </table>
+      </div>`
+  } else {
+    const ly = cov.layers || {}
+    const layerBar = `<div class="layer-strip">
+      <span>L1 材料：${ly.l1_materials?.imported || 0}/${ly.l1_materials?.total || 0}</span>
+      <span>L2 可读页：${ly.l2_pages?.readable || 0} · 局部待核：${ly.l2_pages?.partial || 0} · 不可读：${ly.l2_pages?.unreadable || 0}</span>
+      <span>L3 区块待核/失败：${(ly.l3_regions?.pending || 0) + (ly.l3_regions?.failed || 0)}</span>
+      <span>L4 限定语告警：${ly.l4_refs?.qualify || 0}</span>
+      <span>L5 待核：${ly.l5_review?.open || 0} · 过期：${ly.l5_review?.stale || 0}</span>
+    </div>`
+    const qs = cov.queue_summary || {}
+    const covFltBtns = [
+      ['all', `全部 (${qs.active_total || 0})`],
+      ['structural', `硬盲区·结构 (${qs.structural_total || 0})`],
+      ['heuristic', `启发式线索 (${qs.heuristic_total || 0})`],
+    ]
+      .map(([k, lbl]) => btn('covflt:' + k, lbl, covLayerFilter === k ? 'solid tiny' : 'plain tiny'))
+      .join('')
+    const filteredExcs = (cov.exceptions || []).filter(
+      (ex) => covLayerFilter === 'all' || ex.source_layer === covLayerFilter,
+    )
+    const cards = filteredExcs
+      .map((ex) => {
+        const refIdx = regIssueRef({
+          doc: ex.doc,
+          doc_title: ex.doc_title,
+          page: ex.page || 0,
+          total_pages: (byId(ex.doc)?.pages) || 1,
+          label: `${ex.doc_title} P${(ex.page || 0) + 1}`,
+          sids: ex.sid ? [ex.sid] : [],
+          regions: ex.box && ex.box.length ? [ex.box] : [],
+          quote: ex.qualifier_clause || ex.span_text || ex.detail || '',
+          context_before: [],
+          context_after: [],
+        })
+        const layerBadge =
+          ex.source_layer === 'structural'
+            ? '<span class="st-tag st-pending_dedup">硬盲区</span>'
+            : '<span class="st-tag st-pending">启发式线索</span>'
+        return `<div class="exc-card ${ex.stale ? 'is-stale' : ''}">
+          <div class="line wrap">
+            ${layerBadge}
+            <span class="pill">${esc(ex.kind)}</span>
+            ${ex.stale ? '<span class="badge-warn">原处置已过期·需复核</span>' : ''}
+            <strong>${esc(ex.title)}</strong>
+          </div>
+          <p>${esc(ex.detail)}</p>
+          <div class="line wrap">
+            ${btn('issueref:' + refIdx + ':1', '展开原图核查', 'outline tiny')}
+            ${btn('covact:' + ex.key + ':confirm_irrelevant', '确认无关（填理由）', 'plain tiny')}
+            ${btn('covact:' + ex.key + ':keep_pending', '暂留待核', 'plain tiny')}
+          </div>
+        </div>`
+      })
+      .join('')
+    leftHtml =
+      layerBar +
+      `<div class="line wrap issue-filters">${covFltBtns}</div>` +
+      (cards || '<p class="hint">当前筛选下异常队列已清空。</p>')
+  }
+
+  return `${renderExportBannerFor(estDraft, '买卖合同《起诉状初稿》')}
+    ${tabsHtml}
+    ${ledgerStrip}
+    <div class="issue-split">
+      <div id="issueLeftPane" class="issue-left">${leftHtml}</div>
+      <div id="issuePreviewPane" class="issue-right">${renderIssuePreviewHtml()}</div>
+    </div>`
+}
+
+async function openIssuesModal(keepScroll = false) {
+  const prevPane = $('#issueLeftPane')
+  if (keepScroll && prevPane) issueScrollTop = prevPane.scrollTop
+  issueData = await api(c.id + '/issues')
+  const foot =
+    btn('dldraft', '导出买卖合同《起诉状初稿》(.docx)', 'solid tiny') +
+    btn('dldeliv:evidence', '导出《证据目录》(.docx)', 'outline tiny') +
+    btn('dldeliv:client_checklist', '导出《委托人补证清单》(.docx)', 'outline tiny')
+  dialog(`争点核验与资金对账（${esc(issueData.cause_template)}）`, renderIssuesModal(), foot)
+  modal.classList.add('audit', 'wide-modal', 'issues-modal')
+  const newPane = $('#issueLeftPane')
+  if (newPane && keepScroll) newPane.scrollTop = issueScrollTop
+  bindIssuePreviewImg()
+}
+
+Object.assign(actions, {
+  issues: async () => {
+    issuePreview = { mode: 'empty', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: '' }
+    await openIssuesModal(false)
+  },
+  issuetab: async (k) => {
+    issueTab = k
+    await openIssuesModal(false)
+  },
+  issueflt: async (k) => {
+    issueFilter = k
+    await openIssuesModal(false)
+  },
+  covflt: async (k) => {
+    covLayerFilter = k
+    await openIssuesModal(false)
+  },
+  issueref: (idx, lv = '1') => {
+    const prev = $('#issueLeftPane')
+    if (prev) issueScrollTop = prev.scrollTop
+    issuePreview = { mode: 'source', refIdx: +idx, level: +lv || 1, pageOffset: 0, pairKey: '', txId: '' }
+    refreshIssuePreviewOnly()
+  },
+  issuelv: (lv) => {
+    issuePreview.level = +lv || 1
+    if (issuePreview.level < 4) issuePreview.pageOffset = 0
+    refreshIssuePreviewOnly()
+  },
+  issuepg: (delta) => {
+    issuePreview.pageOffset = (issuePreview.pageOffset || 0) + (+delta || 0)
+    refreshIssuePreviewOnly()
+  },
+  issuejump: (idx) => {
+    const ref = issueRefStore[+idx]
+    if (ref) jumpTarget({ doc: ref.doc, page: (ref.page || 0) + (issuePreview.pageOffset || 0), regions: ref.regions })
+  },
+  issuededup: (pk) => {
+    const prev = $('#issueLeftPane')
+    if (prev) issueScrollTop = prev.scrollTop
+    issuePreview = { mode: 'dedup', refIdx: -1, level: 1, pageOffset: 0, pairKey: pk, txId: '' }
+    refreshIssuePreviewOnly()
+  },
+  issuealloc: (tid) => {
+    const prev = $('#issueLeftPane')
+    if (prev) issueScrollTop = prev.scrollTop
+    issuePreview = { mode: 'alloc', refIdx: -1, level: 1, pageOffset: 0, pairKey: '', txId: tid }
+    refreshIssuePreviewOnly()
+  },
+  pairdec: async (pk, dec) => {
+    const reason = $('#dedupReason')?.value.trim() || ''
+    await api(c.id + '/ledger', JSON.stringify({ op: 'pair_decision', pair_key: pk, decision: dec, reason }))
+    c = await api(c.id)
+    d = byId(d.id) || c.docs[0]
+    await openIssuesModal(true)
+    toast(dec === 'same_tx' ? '已归并为同一笔交易，金额只计一次' : dec === 'separate_tx' ? '已确认为两笔独立交易' : '已保留待核')
+  },
+  savealloc: async (tid) => {
+    const oid = $('#allocOb')?.value || ''
+    const amt = $('#allocAmt')?.value || ''
+    const note = $('#allocNote')?.value.trim() || ''
+    await api(c.id + '/ledger', JSON.stringify({ op: 'set_allocation', transaction_id: tid, obligation_id: oid, amount: amt, note }))
+    c = await api(c.id)
+    d = byId(d.id) || c.docs[0]
+    await openIssuesModal(true)
+    toast('款项归属分配已保存并通过总额守恒校验')
+  },
+  rmalloc: async (tid, oid) => {
+    await api(c.id + '/ledger', JSON.stringify({ op: 'remove_allocation', transaction_id: tid, obligation_id: oid }))
+    c = await api(c.id)
+    d = byId(d.id) || c.docs[0]
+    await openIssuesModal(true)
+    toast('已移除该笔合同分配')
+  },
+  addob: async () => {
+    const title = $('#newObTitle')?.value.trim() || ''
+    const amt = $('#newObAmt')?.value || ''
+    if (!title || !amt) return toast('请填写合同/订单名称与约定金额')
+    await api(c.id + '/ledger', JSON.stringify({ op: 'add_obligation', title, amount: amt }))
+    c = await api(c.id)
+    d = byId(d.id) || c.docs[0]
+    await openIssuesModal(true)
+    toast('已新增合同/订单义务，可用于跨合同款项拆分')
+  },
+  covact: async (key, action) => {
+    let reason = ''
+    if (action === 'confirm_irrelevant') {
+      reason = prompt('请填写确认无关的简要理由（必填，防误销账）：') || ''
+      if (!reason.trim()) return toast('未填写理由，已取消操作')
+    }
+    await api(c.id + '/coverage', JSON.stringify({ key, action, reason }))
+    c = await api(c.id)
+    d = byId(d.id) || c.docs[0]
+    await openIssuesModal(true)
+    toast(action === 'confirm_irrelevant' ? '已记录确认无关并留痕（底层 OCR 变动将自动标过期）' : '已标记暂留待核')
+  },
+  dldraft: () => {
+    const a = document.createElement('a')
+    a.href = `/api/${c.id}/draft/export/docx?v=${c.version}`
+    a.download = ''
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(async () => {
+      try {
+        c = await api(c.id)
+        d = byId(d.id) || c.docs[0]
+        draw(true)
+        if (modal.open && modal.classList.contains('issues-modal')) await openIssuesModal(true)
+      } catch {}
+    }, 800)
+  },
 })
 window.onhashchange = () => route().catch((e) => toast(e.message))
 window.onbeforeunload = (e) => {

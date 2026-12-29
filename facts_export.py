@@ -66,17 +66,24 @@ def _md_cell(s):
     return _md_prose(s).replace("|", "\\|").replace("\n", " ").strip()
 
 
-def facts_fingerprint(case):
-    """计算全案交付内容的确定性指纹（16位 hex）；任何事实、OCR 引用、裁决或范围变化都会触发指纹变化。"""
-    m = build_delivery_model(case)
+def facts_fingerprint(case, *, _model=None, _doc_revs=None, _ledger_fp=None):
+    """计算全案交付内容的确定性指纹（16位 hex）；任何事实、OCR/旋转/原件引用、交易对账或裁决变化都会触发指纹变化。"""
+    m = _model if _model is not None else build_delivery_model(case)
     if not m:
         return ""
+    if _doc_revs is None:
+        import snapshot
+
+        _, _doc_revs = snapshot.compute_material_revisions(case)
     dv = m["decision_view"]
+    referenced_docs = sorted({r["d"] for fr in m["chronicle"] for r in fr["recs"] if r.get("d")})
     canonical = dict(
         case_name=m["case_name"],
         cause=m["cause"],
         summary=m["summary"],
         scope_notes=m["scope_notes"],
+        doc_revs={did: _doc_revs.get(did, "") for did in referenced_docs},
+        ledger_fp=_ledger_fp or "",
         chronicle=[
             dict(
                 id=fr["id"],
@@ -198,13 +205,13 @@ def export_status(case_dir, case, *, kind="facts", cur_fp=None):
     )
 
 
-def build_delivery_model(case):
+def build_delivery_model(case, *, _dv=None, _doc_revs=None):
     """构建网页四页签与三格式导出的唯一权威交付模型（纯确定性、只读）。"""
     bundle = case.get("case_facts")
     if not isinstance(bundle, dict) or not bundle.get("facts"):
         return None
 
-    dv = decisions.reconcile(case)
+    dv = _dv if _dv is not None else decisions.reconcile(case)
     targets_by_fact = {}
     for t in dv["targets"]:
         if t.get("fact_id"):
@@ -396,12 +403,17 @@ def build_delivery_model(case):
     )
 
 
-def export_md(case):
+def export_md(case, *, _base=None):
     """导出纯 Markdown 大事记表、带引注事实经过与冲突裁决清单（转义原始 HTML 标签）。"""
-    m = build_delivery_model(case)
+    m = _base["dm"] if _base is not None else build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
-    fp = facts_fingerprint(case)
+    fp = facts_fingerprint(
+        case,
+        _model=m,
+        _doc_revs=_base["doc_revs"] if _base is not None else None,
+        _ledger_fp=_base["led"]["fingerprint"] if _base is not None and _base.get("led") else None,
+    )
     dv = m["decision_view"]
     lines = [
         f"# {_md_prose(m['case_name'])} · 案件事实与核查交付稿",
@@ -477,12 +489,17 @@ def _normalize_docx_zip(raw_bytes):
     return dst.getvalue()
 
 
-def export_docx(case):
+def export_docx(case, *, _base=None):
     """导出字节可复现的显式 A4 Word 交付文档（.docx）。"""
-    m = build_delivery_model(case)
+    m = _base["dm"] if _base is not None else build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
-    fp = facts_fingerprint(case)
+    fp = facts_fingerprint(
+        case,
+        _model=m,
+        _doc_revs=_base["doc_revs"] if _base is not None else None,
+        _ledger_fp=_base["led"]["fingerprint"] if _base is not None and _base.get("led") else None,
+    )
     dv = m["decision_view"]
 
     doc = Document()
@@ -567,12 +584,17 @@ def export_docx(case):
     return _normalize_docx_zip(buf.getvalue())
 
 
-def export_html(case):
+def export_html(case, *, _base=None):
     """导出单文件零外链离线案件看板（严格 HTML 转义，无内联数据注入，A4 打印自动展开全页签）。"""
-    m = build_delivery_model(case)
+    m = _base["dm"] if _base is not None else build_delivery_model(case)
     if not m:
         raise ValueError("当前案卷尚无全案事实表，请先执行「全案事实」精读")
-    fp = facts_fingerprint(case)
+    fp = facts_fingerprint(
+        case,
+        _model=m,
+        _doc_revs=_base["doc_revs"] if _base is not None else None,
+        _ledger_fp=_base["led"]["fingerprint"] if _base is not None and _base.get("led") else None,
+    )
     e = lambda s: html.escape(str(s or ""), quote=True)
 
     def render_tl_group(title, items):
