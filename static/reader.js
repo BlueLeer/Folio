@@ -392,6 +392,7 @@ async function route() {
   if (startAt === 'checks') actions.audit()
   if (startAt === 'diff' && c.reorg_diff) actions.diff()
   if (startAt === 'facts') actions.facts()
+  if (startAt === 'deliverables') actions.deliverables()
 }
 Object.assign(actions, {
   close,
@@ -559,7 +560,12 @@ function reviewTools() {
   const classic = c.docs.some((x) => x.kind !== '其他') || c.demo
   const factCount = c.case_facts?.facts?.length || 0
   const staleDot = c.facts_export_status?.is_stale ? '<em class="stale-dot" title="已有事实/裁决变更，上次导出已过期">旧稿过期</em>' : ''
+  const delivCount = c.deliverables?.evidence?.included_count || 0
+  const delivStale = c.deliverables?.export_status?.any_stale
+    ? '<em class="stale-dot" title="目录或底稿导出后已有改动，请重新导出">旧稿过期</em>'
+    : ''
   return (
+    btn('deliverables', '证据目录' + (delivCount ? ' <em>' + delivCount + '</em>' : '') + delivStale, 'outline') +
     btn('facts', '全案事实' + (factCount ? ' <em>' + factCount + '</em>' : '') + staleDot, 'outline') +
     (hasLayout
       ? btn(
@@ -571,7 +577,7 @@ function reviewTools() {
     (c.reorg_diff ? btn('diff', '改前对比', 'outline') : '') +
     (!c.demo ? btn('reorg', '重新整理', 'outline') : '') +
     (classic
-      ? '<a class="outline" href="/classic#' + c.id + '">分析与文书 ' + icon('right', 15) + '</a>'
+      ? '<a class="outline" href="/classic#' + c.id + '">旧版演示 ' + icon('right', 15) + '</a>'
       : '')
   )
 }
@@ -579,6 +585,191 @@ let factLinks = []
 let decisionTargets = []
 let factsTab = 'threads'
 let tlGroupBy = 'time'
+let delivTab = 'evidence'
+let editingEvDoc = ''
+
+function renderExportBannerFor(st, label) {
+  if (!st || !st.has_exports) {
+    return `<div class="exp-banner"><strong>${esc(label)}：</strong>当前版本 <b>v${c.version}</b>${
+      st?.current_fp ? `（指纹 <code>${esc(st.current_fp.slice(0, 8))}</code>）` : ''
+    }，尚未导出过 Word 稿件。</div>`
+  }
+  const latest = st.latest
+  if (st.is_stale) {
+    return `<div class="exp-banner stale"><strong>${esc(label)} · 旧稿已过期：</strong>上次导出 <b>v${latest.version}</b>（${esc(
+      latest.exported_at,
+    )} · 指纹 <code>${esc((latest.facts_fp || '').slice(0, 8))}</code>）后已有改动，请重新导出。</div>`
+  }
+  return `<div class="exp-banner fresh"><strong>${esc(label)} · 最新导出有效：</strong>v${latest.version}（${esc(
+    latest.exported_at,
+  )} · 指纹 <code>${esc((latest.facts_fp || '').slice(0, 8))}</code>）与当前卷宗一致。</div>`
+}
+
+function renderDeliverablesModal() {
+  factLinks = []
+  const reg = (t) => {
+    const idx = factLinks.length
+    factLinks.push(t)
+    return idx
+  }
+  const dlv = c.deliverables || {}
+  const ev = dlv.evidence || { rows: [], forms: [] }
+  const ib = dlv.internal || { summary: {}, conflicts: [], stmt_only_facts: [], doc_issues: [], client_questions: [], excluded_docs: [] }
+  const est = dlv.export_status || {}
+  const sum = ib.summary || {}
+
+  const tabs = [
+    ['evidence', `证据目录（拟对外 · ${ev.included_count || 0}）`],
+    ['internal', `内部核验与补证（仅内部 · ${sum.questions_total || 0}）`],
+    ['history', '导出版本总览'],
+  ]
+  const tabBar = `<div class="f-tabs">${tabs
+    .map(([k, lbl]) => btn('delivtab:' + k, lbl, delivTab === k ? 'solid tiny' : 'outline tiny'))
+    .join('')}</div>`
+
+  let bodyHtml = ''
+  if (delivTab === 'evidence') {
+    const banner = renderExportBannerFor(est.evidence, '对外《证据目录》')
+    const statLine = `<p class="deliv-meta">共纳入 <b>${ev.included_count || 0}</b> 份${
+      ev.excluded_count ? ` · 已移出目录 ${ev.excluded_count} 份` : ''
+    } · 待核对 ${ev.pending_docs || 0} 份。<small>拟对外稿与内部冲突/策略严格物理隔离，不会把内部批注与未决分歧带入对外目录。</small></p>`
+    const rowsHtml = (ev.rows || [])
+      .map((r) => {
+        const isEditing = editingEvDoc === r.doc_id
+        const factPills = (r.linked_facts || [])
+          .map((lf) =>
+            btn(
+              'seefact:' + reg({ doc: r.doc_id, item: lf.item, page: lf.page, regions: lf.regions, sids: lf.sids }),
+              esc(`${lf.id} · ${lf.title.slice(0, 14)}`) + icon('loc', 11),
+              'anchor',
+            ),
+          )
+          .join('')
+        const statusBadge = r.excluded
+          ? '<span class="f-tag">已移出目录</span>'
+          : r.needs_review
+            ? `<span class="f-tag warn" title="${esc((r.review_reasons || []).join('；'))}">待核：${esc((r.review_reasons || [])[0] || '待核对')}</span>`
+            : '<span class="f-tag ok">已核对</span>'
+        const editorHtml = isEditing
+          ? `<div class="ev-edit"><label>证据形态<select id="evForm">${(ev.forms || [])
+              .map((f) => `<option ${f === r.form ? 'selected' : ''}>${esc(f)}</option>`)
+              .join('')}</select></label><label>拟证明事项（保持客观克制表述）<textarea id="evPurpose" rows="3">${esc(
+              r.purpose,
+            )}</textarea></label><label>对外备注（选填，勿写内部策略）<input id="evNote" value="${esc(
+              r.note || '',
+            )}" placeholder="如：原件待庭审出示"></label><div class="line">${btn(
+              'saveev:' + r.doc_id,
+              '保存修订',
+              'solid tiny',
+            )}${btn('cancelev', '取消', 'outline tiny')}</div></div>`
+          : `<div class="ev-body"><div><small>来源：</small>${esc((r.source_files || []).join('；'))} · ${r.pages} 页 ｜ <small>形态：</small><b>${esc(
+              r.form,
+            )}</b></div><div class="ev-purpose"><small>证明目的：</small>${esc(r.purpose)}${
+              r.purpose_edited ? ' <em class="manual">律师修订</em>' : ''
+            }</div>${r.note ? `<div class="ev-note"><small>对外备注：</small>${esc(r.note)}</div>` : ''}${
+              factPills ? `<div class="tl-pills" style="margin-top:6px">${factPills}</div>` : ''
+            }</div>`
+        return `<section class="finding ev-card ${r.excluded ? 'is-excluded' : ''}"><div class="f-top"><h3><span class="ev-code">${esc(
+          r.code,
+        )}</span> ${esc(r.title)}</h3><div class="f-badges"><span class="f-tag">${esc(r.category)}</span>${statusBadge}</div></div>${editorHtml}<div class="ev-ops">${btn(
+          'jumpdoc:' + r.doc_id,
+          '查看原图',
+          'text tiny',
+        )}${btn('editev:' + r.doc_id, isEditing ? '收起编辑' : '编辑证明目的/形态', 'outline tiny')}${btn(
+          'toggleev:' + r.doc_id + ':' + (r.excluded ? '0' : '1'),
+          r.excluded ? '恢复入目录' : '移出对外目录',
+          'text tiny',
+        )}</div></section>`
+      })
+      .join('')
+    bodyHtml = banner + statLine + (rowsHtml || '<p>当前案卷暂无证据材料。</p>')
+  } else if (delivTab === 'internal') {
+    const banner =
+      `<div class="exp-banner stale"><strong>【内部工作底稿 · 严禁直接对外提交】</strong>本页汇集跨材料分歧、单方陈述警示、原件待辨项与委托人补证清单，与对外《证据目录》物理分离。</div>` +
+      renderExportBannerFor(est.internal, '内部《核验底稿》')
+    const qList = (ib.client_questions || [])
+      .map((q, qi) => {
+        const pills = (q.targets || [])
+          .slice(0, 3)
+          .map((tg) => btn('seefact:' + reg(tg), esc(`${tg.doc} · 第${(tg.page || 0) + 1}页`) + icon('loc', 11), 'anchor'))
+          .join('')
+        return `<div class="gap-row ${q.done ? 'done' : ''}"><div class="f-top"><div class="line">${btn(
+          'togglegap:' + encodeURIComponent(q.key) + ':' + (q.done ? '0' : '1'),
+          q.done ? '✓ 已核实' : '○ 待核实',
+          q.done ? 'outline tiny' : 'solid tiny',
+        )}<span class="f-tag ${q.priority === 'high' ? 'danger' : 'warn'}">${esc(q.category)}</span><strong>${qi + 1}. ${esc(
+          q.question,
+        )}</strong></div>${q.custom ? btn('delgap:' + encodeURIComponent(q.key), '删除', 'text tiny') : ''}</div><small>${esc(
+          q.why,
+        )}</small>${pills ? `<div class="tl-pills" style="margin-top:4px">${pills}</div>` : ''}</div>`
+      })
+      .join('')
+    const addGapBox = `<div class="gap-add"><input id="newGapInput" placeholder="补充一条要发给委托人核实的问题（如：请补发2025年3月完整银行流水）">${btn(
+      'addgap',
+      '加入补证清单',
+      'outline tiny',
+    )}</div>`
+    const cfHtml = (ib.conflicts || [])
+      .map((x) => {
+        const pills = (x.targets || [])
+          .slice(0, 4)
+          .map((tg) => btn('seefact:' + reg(tg), esc(`${tg.doc} · 第${(tg.page || 0) + 1}页`) + icon('loc', 11), 'anchor'))
+          .join('')
+        const badge =
+          x.state === 'active'
+            ? `<span class="f-tag ok">已裁决：${esc(x.chosen_label || '已确认')}</span>`
+            : x.stale
+              ? '<span class="f-tag danger">原裁决过期需复核</span>'
+              : '<span class="f-tag warn">待律师裁决</span>'
+        return `<div class="finding"><div class="f-top"><strong>${esc(x.topic)}</strong>${badge}</div><p>${esc(
+          x.text,
+        )}</p><div class="tl-pills">${pills}</div></div>`
+      })
+      .join('')
+    const stmtHtml = (ib.stmt_only_facts || [])
+      .map((sf) => {
+        const pills = (sf.targets || [])
+          .map((tg) => btn('seefact:' + reg(tg), esc(`${tg.doc} · 第${(tg.page || 0) + 1}页`) + icon('loc', 11), 'anchor'))
+          .join('')
+        return `<div class="finding"><div class="f-top"><strong>${esc(sf.id)} · ${esc(sf.title)}</strong><span class="f-tag warn">仅有单方陈述</span></div><div class="tl-pills">${pills}</div></div>`
+      })
+      .join('')
+    bodyHtml =
+      banner +
+      `<div class="f-thread"><div class="bar"><h4>一、给委托人的补证核实清单（已完成 ${sum.questions_done || 0}/${
+        sum.questions_total || 0
+      }）</h4>${btn('copygaps', '一键复制发给委托人', 'outline tiny')}</div>${qList || '<p>暂无待补证核实问题。</p>'}${addGapBox}</div>` +
+      `<div class="f-thread"><h4>二、跨材料冲突与核查异常（待决 ${sum.conflicts_pending || 0}/${sum.conflicts_total || 0}）</h4>${
+        cfHtml || '<p>当前无跨材料冲突。</p>'
+      }</div>` +
+      (stmtHtml ? `<div class="f-thread"><h4>三、仅有单方陈述的事实（需补强客观佐证）</h4>${stmtHtml}</div>` : '')
+  } else {
+    const blocks = [
+      ['对外《证据目录》', est.evidence, 'dldeliv:evidence', '导出证据目录 (.docx)'],
+      ['内部《核验底稿与补证清单》', est.internal, 'dldeliv:internal', '导出内部底稿 (.docx)'],
+      ['《全案事实交付稿》', est.facts, 'dlfacts:docx', '导出全案事实 (.docx)'],
+    ]
+    bodyHtml = blocks
+      .map(([title, st, act, btnLbl]) => {
+        const rows = ((st && st.history) || [])
+          .map(
+            (r) =>
+              `<li><span>v${r.version} · .${esc(r.fmt)} · ${esc(r.exported_at)} · <code>${esc((r.facts_fp || '').slice(0, 8))}</code> · ${esc(
+                r.filename || '',
+              )}</span><span class="f-tag ${r.stale ? 'danger' : 'ok'}">${r.stale ? '已过期' : '当前有效'}</span></li>`,
+          )
+          .join('')
+        const canExport = act !== 'dlfacts:docx' || Boolean(c.case_facts?.facts?.length)
+        return `<div class="f-thread"><div class="bar"><h4>${esc(title)}</h4>${
+          canExport ? btn(act, btnLbl, 'outline tiny') : '<small>需先完成全案事实精读</small>'
+        }</div>${renderExportBannerFor(st, title)}${
+          rows ? `<ul class="exp-hist-list">${rows}</ul>` : '<small>暂无历史导出记录。</small>'
+        }</div>`
+      })
+      .join('')
+  }
+  return tabBar + bodyHtml
+}
 function renderTimelineView(deliv) {
   const tl = deliv.timeline || { occurred: [], agreed: [], undated: [] }
   const reg = (r) => {
@@ -932,6 +1123,99 @@ Object.assign(actions, {
     draw(true)
     actions.facts()
     toast(op === 'revert' ? '已撤销裁决并记入审计流水' : '裁决已保存，重跑与补传后自动保留')
+  },
+  deliverables: () => {
+    const foot =
+      delivTab === 'evidence'
+        ? btn('dldeliv:evidence', '导出对外《证据目录》(.docx)', 'solid tiny') +
+          btn('dldeliv:internal', '导出内部底稿 (.docx)', 'outline tiny')
+        : btn('dldeliv:internal', '导出《内部核验底稿》(.docx)', 'solid tiny') +
+          btn('dldeliv:evidence', '导出证据目录 (.docx)', 'outline tiny')
+    dialog('证据目录与内部核验底稿（理卷 · Folio）', renderDeliverablesModal(), foot)
+    modal.classList.add('audit', 'wide-modal')
+  },
+  delivtab: (k) => {
+    delivTab = k
+    editingEvDoc = ''
+    actions.deliverables()
+  },
+  editev: (did) => {
+    editingEvDoc = editingEvDoc === did ? '' : did
+    actions.deliverables()
+  },
+  cancelev: () => {
+    editingEvDoc = ''
+    actions.deliverables()
+  },
+  saveev: async (did) => {
+    const payload = {
+      op: 'evidence_meta',
+      doc: did,
+      form: $('#evForm')?.value || '',
+      purpose: $('#evPurpose')?.value || '',
+      note: $('#evNote')?.value || '',
+    }
+    c = await api(c.id + '/deliverables', JSON.stringify(payload))
+    d = byId(d.id) || c.docs[0]
+    editingEvDoc = ''
+    draw(true)
+    actions.deliverables()
+    toast('已保存证据目录修订（重新整理时自动保留）')
+  },
+  toggleev: async (did, flag) => {
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'evidence_meta', doc: did, excluded: flag === '1' }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+    toast(flag === '1' ? '已移出对外证据目录（原件完整保留，内部底稿可见）' : '已恢复纳入对外证据目录')
+  },
+  togglegap: async (encKey, flag) => {
+    const key = decodeURIComponent(encKey)
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'gap_check', key, done: flag === '1' }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+  },
+  addgap: async () => {
+    const q = $('#newGapInput')?.value.trim()
+    if (!q) return toast('请先填写需要核实的问题')
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'add_gap', question: q }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+    toast('已加入补证核实清单')
+  },
+  delgap: async (encKey) => {
+    const key = decodeURIComponent(encKey)
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'remove_gap', key }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+  },
+  copygaps: async () => {
+    const qs = (c.deliverables?.internal?.client_questions || []).filter((q) => !q.done)
+    if (!qs.length) return toast('当前没有未完成的补证问题')
+    const txt =
+      `您好，经初步核对「${c.display_name}」现有材料，以下事项烦请协助核实或补充凭证：\n\n` +
+      qs.map((q, i) => `${i + 1}. ${q.question}`).join('\n')
+    await navigator.clipboard.writeText(txt)
+    toast(`已复制 ${qs.length} 条补证问题，可直接粘贴发给委托人`)
+  },
+  dldeliv: (kind) => {
+    const a = document.createElement('a')
+    a.href = `/api/${c.id}/deliverables/export/${kind}?v=${c.version}`
+    a.download = ''
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(async () => {
+      try {
+        c = await api(c.id)
+        d = byId(d.id) || c.docs[0]
+        draw(true)
+        if (modal.open) actions.deliverables()
+      } catch {}
+    }, 600)
   },
   dlfacts: (fmt) => {
     const a = document.createElement('a')

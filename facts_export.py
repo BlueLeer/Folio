@@ -132,16 +132,17 @@ def _pending_summary(dv):
     return " · ".join(bits) if bits else "当前无未决分歧"
 
 
-def record_export(case_dir, case, fmt, filename):
+def record_export(case_dir, case, fmt, filename, *, kind="facts", fp=None):
     """在独立侧车文件 exports.json 记录导出版本与指纹（绝不修改 case.json 字节）。"""
-    fp = facts_fingerprint(case)
+    eff_fp = fp if fp is not None else facts_fingerprint(case)
     dv = decisions.reconcile(case)
     prog = dv["progress"]
     entry = dict(
+        kind=kind,
         fmt=fmt,
         filename=filename,
         version=int(case.get("version") or 1),
-        facts_fp=fp,
+        facts_fp=eff_fp,
         exported_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         pending=max(0, prog["total"] - prog["decided"]),
         stale_decisions=prog["stale"],
@@ -156,16 +157,16 @@ def record_export(case_dir, case, fmt, filename):
         except Exception:
             rows = []
     rows.insert(0, entry)
-    rows = rows[:30]
+    rows = rows[:60]
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(p)
     return entry
 
 
-def export_status(case_dir, case):
-    """计算当前案卷导出历史及是否因后续事实/OCR/裁决改动而过期。"""
-    cur_fp = facts_fingerprint(case)
+def export_status(case_dir, case, *, kind="facts", cur_fp=None):
+    """计算指定交付类型（facts / evidence / internal）的导出历史及是否过期。"""
+    eff_fp = cur_fp if cur_fp is not None else facts_fingerprint(case)
     cur_ver = int(case.get("version") or 1)
     p = Path(case_dir) / "exports.json"
     rows = []
@@ -173,22 +174,23 @@ def export_status(case_dir, case):
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, list):
-                rows = raw
+                rows = [r for r in raw if (r.get("kind") or "facts") == kind]
         except Exception:
             rows = []
     history = []
     for r in rows[:10]:
         rfp = str(r.get("facts_fp") or "")
         rver = int(r.get("version") or 0)
-        stale = bool(cur_fp and rfp and rfp != cur_fp)
+        stale = bool(eff_fp and rfp and rfp != eff_fp)
         reason = ""
         if stale:
-            reason = f"导出时版本 v{rver}（指纹 {rfp[:8]}）之后，事实、OCR 或律师裁决已发生变化"
-        history.append({**r, "stale": stale, "stale_reason": reason})
+            reason = f"导出时版本 v{rver}（指纹 {rfp[:8]}）之后，内容、OCR 或裁决已发生变化"
+        history.append({**r, "kind": r.get("kind") or "facts", "stale": stale, "stale_reason": reason})
     latest = history[0] if history else None
     return dict(
+        kind=kind,
         current_version=cur_ver,
-        current_fp=cur_fp,
+        current_fp=eff_fp,
         has_exports=bool(history),
         latest=latest,
         is_stale=bool(latest and latest["stale"]),

@@ -13,6 +13,7 @@ import case_facts
 import chat_summary
 import cross_audit
 import decisions
+import deliverables
 import facts_cli
 import facts_export
 import jobs
@@ -127,13 +128,33 @@ def summary(c):
 def view(c):
     p = get_pack(c)
     graph = skeleton.summarize(c, p)
+    case_dir = ROOT / c["id"]
+    ev_list = deliverables.build_evidence_list(c)
+    int_brief = deliverables.build_internal_brief(c)
+    ev_st = facts_export.export_status(
+        case_dir, c, kind="evidence", cur_fp=deliverables.deliverable_fingerprint(c, "evidence")
+    )
+    int_st = facts_export.export_status(
+        case_dir, c, kind="internal", cur_fp=deliverables.deliverable_fingerprint(c, "internal")
+    )
+    facts_st = facts_export.export_status(case_dir, c, kind="facts")
     return {
         **c,
         **graph,
         "checks": evidence.audit(c),
         "decision_view": decisions.reconcile(c),
         "facts_delivery": facts_export.build_delivery_model(c),
-        "facts_export_status": facts_export.export_status(ROOT / c["id"], c),
+        "facts_export_status": facts_st,
+        "deliverables": {
+            "evidence": ev_list,
+            "internal": int_brief,
+            "export_status": {
+                "evidence": ev_st,
+                "internal": int_st,
+                "facts": facts_st,
+                "any_stale": bool(ev_st["is_stale"] or int_st["is_stale"]),
+            },
+        },
         "display_name": reading.name(c),
         "groups": reading.GROUPS,
     }
@@ -440,6 +461,44 @@ def export_case_facts(cid, fmt):
             download_name=fname,
             as_attachment=True,
         )
+    resp.headers["X-Export-Version"] = ver_tag
+    resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
+    return resp
+
+
+@app.post("/api/<cid>/deliverables")
+def update_deliverables(cid):
+    with _case_lock(cid):
+        c = load(cid, locate=False)
+        check(c)
+        body = request.get_json(silent=True) or {}
+        deliverables.apply_deliverable_op(c, body)
+        c["version"] += 1
+        save(c)
+        return view(c)
+
+
+@app.get("/api/<cid>/deliverables/export/<kind>")
+def export_deliverable(cid, kind):
+    if kind not in ("evidence", "internal"):
+        abort(404)
+    c = load(cid, locate=False)
+    stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", reading.name(c))[:40] or cid[:8]
+    ver_tag = f"v{c.get('version', 1)}"
+    if kind == "evidence":
+        data = deliverables.export_evidence_docx(c)
+        fname = f"{stem}_证据目录_{ver_tag}.docx"
+    else:
+        data = deliverables.export_internal_docx(c)
+        fname = f"{stem}_内部核验底稿与补证清单_{ver_tag}.docx"
+    fp = deliverables.deliverable_fingerprint(c, kind)
+    rec = facts_export.record_export(ROOT / cid, c, "docx", fname, kind=kind, fp=fp)
+    resp = send_file(
+        BytesIO(data),
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        download_name=fname,
+        as_attachment=True,
+    )
     resp.headers["X-Export-Version"] = ver_tag
     resp.headers["X-Export-Fingerprint"] = rec["facts_fp"]
     return resp
