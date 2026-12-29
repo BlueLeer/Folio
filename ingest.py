@@ -5,7 +5,7 @@
   输出：候选材料分类 + 候选记载列表（每条附来源定位、原文与置信度）+ 引擎版本
 """
 
-import subprocess, json, re, shutil, zipfile
+import subprocess, json, re, shutil, threading, zipfile
 from pathlib import Path
 import pypdfium2 as pdf
 import pypdfium2.raw as pdfium_c
@@ -17,6 +17,11 @@ BASE = Path(__file__).resolve().parent
 OCR_ENGINE = "apple-vision-accurate-v1"
 PDF_TEXT_ENGINE = "pdf-text-layer-v1"
 EXTRACT_ENGINE = "regex-baseline-v1"
+
+# PDFium C++ 库非线程安全，并发导入多份 PDF 时仅对极短的渲染/取字层临界区加锁；
+# 占时 90% 的 Apple Vision 子进程与图片缩放完全无锁并发。
+_PDFIUM_LOCK = threading.Lock()
+_SOFFICE_LOCK = threading.Lock()
 
 # 兼容旧引用：材料类型从默认案由包读取
 KINDS = pack_mod.load()["_kinds"]
@@ -177,28 +182,30 @@ def scan(file, root):
         )
         if not Path(office).exists():
             raise ValueError("未找到本地 Word 转换程序，请先另存为 PDF")
-        subprocess.run(
-            [office, "--headless", "--convert-to", "pdf", "--outdir", root, file],
-            timeout=65,
-            check=True,
-            capture_output=True,
-        )
+        with _SOFFICE_LOCK:
+            subprocess.run(
+                [office, "--headless", "--convert-to", "pdf", "--outdir", root, file],
+                timeout=65,
+                check=True,
+                capture_output=True,
+            )
         file.with_suffix(".pdf").rename(root / "preview.pdf")
         file = root / "preview.pdf"
     paths = []
     text_layer_pages = {}
     if file.suffix.lower() == ".pdf":
-        with pdf.PdfDocument(file) as doc:
-            if len(doc) > 80:
-                raise ValueError("单份 PDF 仅支持 80 页以内")
-            for i in range(len(doc)):
-                p = doc[i]
-                path = root / f"{i}.png"
-                p.render(scale=1700 / max(p.get_size())).to_pil().save(path)
-                paths.append(path)
-                lines, mode = extract_pdf_page_text(p)
-                if mode == "text_layer" and lines:
-                    text_layer_pages[i] = lines
+        with _PDFIUM_LOCK:
+            with pdf.PdfDocument(file) as doc:
+                if len(doc) > 80:
+                    raise ValueError("单份 PDF 仅支持 80 页以内")
+                for i in range(len(doc)):
+                    p = doc[i]
+                    path = root / f"{i}.png"
+                    p.render(scale=1700 / max(p.get_size())).to_pil().save(path)
+                    paths.append(path)
+                    lines, mode = extract_pdf_page_text(p)
+                    if mode == "text_layer" and lines:
+                        text_layer_pages[i] = lines
     else:
         with Image.open(file) as im:
             im = ImageOps.exif_transpose(im)

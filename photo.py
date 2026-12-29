@@ -1,9 +1,74 @@
 """Non-destructive OCR fusion. Boxes stay in the original orientation (normalized)."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json, os, re, subprocess
 from pathlib import Path
 from PIL import Image
 from ingest import BASE
+
+_DEFAULT_OCR_WORKERS = 2
+
+
+def _ocr_workers():
+    raw = os.environ.get("FOLIO_OCR_WORKERS", str(_DEFAULT_OCR_WORKERS))
+    try:
+        return max(1, min(4, int(raw)))
+    except ValueError:
+        return _DEFAULT_OCR_WORKERS
+
+
+def _partition_tasks(tasks, workers):
+    """Balance PaddleOCR tasks across workers (heavier detect=True tasks spread first)."""
+    n = max(1, min(workers, len(tasks)))
+    if n <= 1:
+        return [list(tasks)]
+    shards = [[] for _ in range(n)]
+    loads = [0] * n
+    weighted = sorted(
+        enumerate(tasks),
+        key=lambda item: (
+            -(30 if item[1].get("detect") else 0) - max(1, len(item[1].get("lines") or [])),
+            item[0],
+        ),
+    )
+    for _, task in weighted:
+        slot = min(range(n), key=lambda idx: (loads[idx], len(shards[idx]), idx))
+        shards[slot].append(task)
+        loads[slot] += (30 if task.get("detect") else 0) + max(1, len(task.get("lines") or []))
+    return [shard for shard in shards if shard]
+
+
+def _run_paddle_shard(shard_tasks, py, env):
+    args = [
+        "/usr/bin/sandbox-exec",
+        "-p",
+        "(version 1)(allow default)(deny network*)",
+        py,
+        BASE / "ocr_review.py",
+    ]
+    try:
+        output = subprocess.run(
+            args,
+            input=json.dumps(shard_tasks).encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=min(240, 20 + 40 * len(shard_tasks)),
+        ).stdout
+    except subprocess.TimeoutExpired as error:
+        output = error.stdout or b""
+    except OSError:
+        return {}
+    results = {}
+    for line in output.splitlines():
+        if not line.startswith(b'["E'):
+            continue
+        try:
+            eid, data = json.loads(line)
+        except ValueError:
+            continue
+        results[eid] = data
+    return results
 
 
 def angle(lines):
@@ -252,31 +317,16 @@ def process(docs, root):
         OMP_NUM_THREADS="1",
         HF_HUB_OFFLINE="1",
     )
-    args = [
-        "/usr/bin/sandbox-exec",
-        "-p",
-        "(version 1)(allow default)(deny network*)",
-        py,
-        BASE / "ocr_review.py",
-    ]
-    try:
-        output = subprocess.run(
-            args,
-            input=json.dumps(tasks).encode(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            timeout=min(240, 20 + 40 * len(tasks)),
-        ).stdout
-    except subprocess.TimeoutExpired as error:
-        output = error.stdout or b""
-    except OSError:
-        return
-    for line in output.splitlines():
-        if not line.startswith(b'["E'):
-            continue
-        try:
-            eid, data = json.loads(line)
-        except ValueError:
-            continue
-        fuse(next(x for x in docs if x["id"] == eid), data)
+    shards = _partition_tasks(tasks, _ocr_workers())
+    results = {}
+    if len(shards) <= 1:
+        results = _run_paddle_shard(shards[0], py, env)
+    else:
+        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+            futures = [pool.submit(_run_paddle_shard, shard, py, env) for shard in shards]
+            for future in futures:
+                results.update(future.result())
+    for d in docs:
+        data = results.get(d["id"])
+        if data is not None:
+            fuse(d, data)

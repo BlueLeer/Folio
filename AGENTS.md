@@ -36,7 +36,7 @@
 |---|---|---|
 | `core.py` | 集中公共底座：品牌常量与设计色令牌、`LOADED_GUARD_RE`、原子 JSON 读写、显式 A4 Word 创建与 ZIP 归一化 | 跨模块共享的 Word 封装、色值、防越权词表与导出文件名清洗必须统一放此处，禁止各文件重复抄写 |
 | `app.py` / `jobs.py` | Flask 路由、乐观锁 `X-Version`、分案卷锁 `_case_lock`、统一 `_send_tracked_export` 导出封装、标准库后台任务队列 | 所有写操作须校验 `X-Case: local` 与 `X-Version`；耗时任务支持 `?async=1` 返回 `202`；`split/merge/ocr/meta` 须触发 `rebind_case_facts` |
-| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | PDF/DOCX/图片扫描渲染、Apple Vision + 离线禁网 PaddleOCR 融合与置信度校准 | PaddleOCR 须保持 `sandbox-exec` 禁网隔离；保留人工修订行 `original` |
+| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | PDF/DOCX/图片扫描渲染（导入默认 4 并发 `FOLIO_IMPORT_WORKERS`）、Apple Vision + 离线禁网 PaddleOCR 融合（默认 2 并发 `FOLIO_OCR_WORKERS`）与置信度校准 | PDFium/LibreOffice 须保锁；PaddleOCR 须保持 `sandbox-exec` 禁网隔离；并发汇合须按原序保持字节级一致；保留人工修订行 `original` |
 | `evidence.py` / `layout.py` / `reading.py` / `chat_summary.py` | 单材料版面解析、段落聚合、重点排序与会话级聊天梳理 | **禁止为单个案件打硬编码正则补丁**；系统/昵称噪声只标 `meta_noise=True`，绝不删原文 |
 | `ai_runner.py` / `local_ai.py` | 本机 MLX 流式调度器（默认 `Qwen3-8B-4bit`，自动回退 `qwen`） | 超时必须保留已完成的部分结果并安全降级到确定性规则 |
 | `cross_audit.py` / `case_facts.py` / `decisions.py` | 跨材料线索、模式 A 通用事实底座（`case-facts/1`）与持久化律师裁决层 | **保持案由无关**；不得依赖 `F01/F02` 易变编号匹配；OCR 修订后须实时感知并标 `stale` |
@@ -59,7 +59,7 @@
 ## 5. 改动与验证工作流（强制执行）
 
 1. **先写或更新回归测试**：任何核心逻辑、边界条件或 bug 修复，必须同步补充合成用例测试。
-2. **全量回归 + 语法校验**：提交前必须全部通过（当前共 20 组 Python 测试 + 前端语法校验）：
+2. **全量回归 + 语法校验**：提交前必须全部通过（当前共 21 组 Python 测试 + 前端语法校验）：
    ```sh
    for f in test_*.py; do
      .venv/bin/python "$f" || exit 1

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, request, send_file, abort
 from ingest import BASE, scan
 from decimal import Decimal
@@ -236,6 +237,13 @@ def delete_case(cid):
     return {"deleted": cid}
 
 
+def _import_workers():
+    try:
+        return max(1, min(8, int(os.getenv("FOLIO_IMPORT_WORKERS", "4"))))
+    except ValueError:
+        return 4
+
+
 def _run_ingest_pipeline(root, cid, base_case, files, keep, use_ai, expected_version, report=None):
     def _rep(pct, stage):
         if report:
@@ -244,21 +252,31 @@ def _run_ingest_pipeline(root, cid, base_case, files, keep, use_ai, expected_ver
     p = get_pack(base_case)
     folder = root / cid
     folder.mkdir(exist_ok=True)
-    scanned = []
-    errors = []
-    total = max(1, len(files))
     existing_shas = {s["sha"] for s in base_case["sources"]}
-    for idx, (name, content) in enumerate(files, 1):
-        _rep(int(5 + 50 * (idx - 1) / total), f"正在识别材料 ({idx}/{total})：{name[:24]}")
+
+    # 1) 按上传原始顺序先做确定性去重与类型校验，保证同批次重复文件判定与串行完全一致
+    err_by_idx = {}
+    work_items = []
+    for idx, (name, content) in enumerate(files):
         sha = hashlib.sha256(content).hexdigest()
         if sha not in keep and sha in existing_shas:
-            errors.append(name + " 已跳过重复文件")
+            err_by_idx[idx] = name + " 已跳过重复文件"
             continue
         suffix = Path(name).suffix.lower()
         if suffix not in (".pdf", ".png", ".jpg", ".jpeg", ".docx"):
-            errors.append(name + " 文件类型暂不支持")
+            err_by_idx[idx] = name + " 文件类型暂不支持"
             continue
-        sid = "F" + uuid.uuid4().hex
+        existing_shas.add(sha)
+        work_items.append((idx, name, content, sha, suffix, "F" + uuid.uuid4().hex))
+
+    # 2) 多文件并发执行 PDF 渲染与 Apple Vision OCR（默认 4 并发），按原索引保序汇合
+    scanned_by_idx = {}
+    workers = min(_import_workers(), max(1, len(work_items)))
+    done_cnt = 0
+    prog_lock = threading.Lock()
+
+    def _scan_one(item):
+        idx, name, content, sha, suffix, sid = item
         try:
             with tempfile.TemporaryDirectory(dir=folder) as tmp:
                 dest = Path(tmp)
@@ -273,12 +291,43 @@ def _run_ingest_pipeline(root, cid, base_case, files, keep, use_ai, expected_ver
                     page_records=page_records,
                 )
                 dest.rename(folder / sid)
-                existing_shas.add(sha)
-                scanned.append((source, pages))
+                return idx, (source, pages), None
         except ValueError as e:
-            errors.append(name + " " + str(e))
+            return idx, None, name + " " + str(e)
         except Exception:
-            errors.append(name + " 无法读取，请检查是否加密、损坏或超过 80 页")
+            return idx, None, name + " 无法读取，请检查是否加密、损坏或超过 80 页"
+
+    if work_items:
+        _rep(5, f"正在并发识别材料 (0/{len(work_items)}，{workers} 线程)…")
+        if workers <= 1 or len(work_items) <= 1:
+            for it in work_items:
+                idx, res, err = _scan_one(it)
+                done_cnt += 1
+                _rep(int(5 + 50 * done_cnt / len(work_items)), f"正在识别材料 ({done_cnt}/{len(work_items)})：{it[1][:24]}")
+                if err:
+                    err_by_idx[idx] = err
+                else:
+                    scanned_by_idx[idx] = res
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="folio-ocr") as pool:
+                futs = {pool.submit(_scan_one, it): it for it in work_items}
+                for fut in as_completed(futs):
+                    it = futs[fut]
+                    idx, res, err = fut.result()
+                    with prog_lock:
+                        done_cnt += 1
+                        cur_done = done_cnt
+                    _rep(
+                        int(5 + 50 * cur_done / len(work_items)),
+                        f"正在并发识别材料 ({cur_done}/{len(work_items)}，{workers} 线程)：{it[1][:20]}",
+                    )
+                    if err:
+                        err_by_idx[idx] = err
+                    else:
+                        scanned_by_idx[idx] = res
+
+    scanned = [scanned_by_idx[i] for i in sorted(scanned_by_idx)]
+    errors = [err_by_idx[i] for i in sorted(err_by_idx)]
 
     with _case_lock(cid):
         # 补充导入时重读最新案卷并核对版本，避免覆盖后台识别期间用户的人工修订
