@@ -78,7 +78,10 @@ node --check static/reader.js
 | `llm_bridge.py` / `facts_cli.py` / `reorganize.py` | 可选外部模型桥接、CLI 精读工具与非破坏性重新整理 |
 | `static/` | 原生前端界面（`index.html`、`reader.js`、`reader.css` 等，无构建步骤） |
 | `samples/` / `示例文书/` / `packs/` / `word/` | 纯合成模拟案卷样例与旧版买卖合同演示模块 |
+| `AGENTS.md` | AI 编程助手与工程协作约束、数据契约及隐私红线 |
+| `DESIGN.md` | 视觉交互设计系统（Design Tokens / 叠层规范）与系统架构 |
 | `BOUNDARIES.md` | 产品定位、执业责任、隐私与工程边界规范 |
+| `ROADMAP.md` | 阶段路线图、验收门槛与现阶段不做清单 |
 
 ---
 
