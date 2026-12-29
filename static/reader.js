@@ -839,7 +839,7 @@ function renderDeliverablesModal() {
           )
           .join('')
         const mergeCtrl = otherGroups.length
-          ? `<div class="line" style="margin-top:8px"><small>整组合并到：</small><select id="mergeDst" style="width:auto;margin:0;padding:4px 8px">${otherGroups
+          ? `<div class="line mt8"><small>整组合并到：</small><select id="mergeDst" class="inline-select">${otherGroups
               .map((og) => `<option value="${esc(og.gid)}">${esc(og.code)} · ${esc(og.title.slice(0, 18))}</option>`)
               .join('')}</select>${btn('mergegrp:' + r.gid, '确认合并', 'outline tiny')}</div>`
           : ''
@@ -861,8 +861,8 @@ function renderDeliverablesModal() {
               r.form,
             )}</b></div><div class="ev-purpose"><small>证明目的：</small>${esc(r.purpose)}${
               r.purpose_edited ? ' <em class="manual">律师修订</em>' : ''
-            }</div>${r.note ? `<div class="ev-note"><small>对外备注：</small>${esc(r.note)}</div>` : ''}<div class="tl-pills" style="margin-top:5px">${docChips}</div>${
-              factPills ? `<div class="tl-pills" style="margin-top:4px"><small>关联事实：</small>${factPills}</div>` : ''
+            }</div>${r.note ? `<div class="ev-note"><small>对外备注：</small>${esc(r.note)}</div>` : ''}<div class="tl-pills mt6">${docChips}</div>${
+              factPills ? `<div class="tl-pills mt4"><small>关联事实：</small>${factPills}</div>` : ''
             }</div>`
         return `<section class="finding ev-card ${r.excluded ? 'is-excluded' : ''}"><div class="f-top"><h3><span class="ev-code">${esc(
           r.code,
@@ -916,7 +916,7 @@ function renderDeliverablesModal() {
           q.question,
         )}</strong></div>${q.custom ? btn('delgap:' + encodeURIComponent(q.key), '删除', 'text tiny') : ''}</div><small>${esc(
           q.why,
-        )}</small>${pills ? `<div class="tl-pills" style="margin-top:4px">${pills}</div>` : ''}</div>`
+        )}</small>${pills ? `<div class="tl-pills mt4">${pills}</div>` : ''}</div>`
       })
       .join('')
     const addGapBox = `<div class="gap-add"><input id="newGapInput" placeholder="补充一条要发给委托人核实的问题（如：请补发2025年3月完整银行流水）">${btn(
@@ -1103,7 +1103,7 @@ function renderNarrativeView(deliv) {
     sec('（一）已发生事实经过', tl.occurred) +
     sec('（二）合同/文件约定条款（不作已发生事实）', tl.agreed) +
     sec('（三）未载明具体日期的事实', tl.undated) +
-    `<div class="brain-actions" style="margin-top:14px">` +
+    `<div class="brain-actions mt14">` +
     btn('dlfacts:docx', '导出 Word (.docx)', 'solid') +
     btn('dlfacts:html', '导出离线看板 (.html)', 'outline') +
     btn('dlfacts:md', '导出 Markdown (.md)', 'outline') +
@@ -1346,6 +1346,25 @@ function scheduleExportRefresh(delayMs = 600) {
     }
   }, delayMs)
 }
+function triggerExportDownload(url, delayMs = 600) {
+  const a = document.createElement('a')
+  a.href = url
+  a.download = ''
+  document.body.append(a)
+  a.click()
+  a.remove()
+  scheduleExportRefresh(delayMs)
+}
+async function runDeliverableOp(payload, { msg = '', resetEdit = false, preserveScroll = false } = {}) {
+  const prevScroll = preserveScroll ? modal.scrollTop : null
+  c = await api(c.id + '/deliverables', JSON.stringify(payload))
+  d = byId(d.id) || c.docs[0]
+  if (resetEdit) clearEvEditState()
+  draw(true)
+  actions.deliverables()
+  if (prevScroll !== null) modal.scrollTop = prevScroll
+  if (msg) toast(msg)
+}
 
 Object.assign(actions, {
   audit: () => {
@@ -1411,86 +1430,46 @@ Object.assign(actions, {
     actions.deliverables()
     modal.scrollTop = prevScroll
   },
-  saveev: async (gid) => {
-    const payload = {
-      op: 'group_edit',
-      gid,
-      title: $('#evTitle')?.value || '',
-      form: $('#evForm')?.value || '',
-      purpose: $('#evPurpose')?.value || '',
-      note: $('#evNote')?.value || '',
-    }
-    const prevScroll = modal.scrollTop
-    c = await api(c.id + '/deliverables', JSON.stringify(payload))
-    d = byId(d.id) || c.docs[0]
-    clearEvEditState()
-    draw(true)
-    actions.deliverables()
-    modal.scrollTop = prevScroll
-    toast('已保存证据组修订（重新整理时自动保留）')
-  },
-  toggleev: async (gid, flag) => {
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_edit', gid, excluded: flag === '1' }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-    toast(flag === '1' ? '已整组移出对外证据目录（原件完整保留）' : '已恢复纳入对外证据目录')
-  },
-  movegrp: async (gid, dir) => {
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_move', gid, dir }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-  },
-  mergegrp: async (src_gid) => {
+  saveev: (gid) =>
+    runDeliverableOp(
+      {
+        op: 'group_edit',
+        gid,
+        title: $('#evTitle')?.value || '',
+        form: $('#evForm')?.value || '',
+        purpose: $('#evPurpose')?.value || '',
+        note: $('#evNote')?.value || '',
+      },
+      { msg: '已保存证据组修订（重新整理时自动保留）', resetEdit: true, preserveScroll: true },
+    ),
+  toggleev: (gid, flag) =>
+    runDeliverableOp(
+      { op: 'group_edit', gid, excluded: flag === '1' },
+      { msg: flag === '1' ? '已整组移出对外证据目录（原件完整保留）' : '已恢复纳入对外证据目录' },
+    ),
+  movegrp: (gid, dir) => runDeliverableOp({ op: 'group_move', gid, dir }),
+  mergegrp: (src_gid) => {
     const dst_gid = $('#mergeDst')?.value
     if (!dst_gid) return
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_merge', src_gid, dst_gid }))
-    d = byId(d.id) || c.docs[0]
-    clearEvEditState()
-    draw(true)
-    actions.deliverables()
-    toast('已合并证据组')
+    return runDeliverableOp({ op: 'group_merge', src_gid, dst_gid }, { msg: '已合并证据组', resetEdit: true })
   },
-  movedoc: async (did, dst_gid) => {
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'doc_move', doc: did, dst_gid }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-    toast(dst_gid === '__exclude__' ? '已移出对外目录' : dst_gid === '__new__' ? '已拆出独立成组' : '已调整所属证据组')
-  },
-  resetgroups: async () => {
+  movedoc: (did, dst_gid) =>
+    runDeliverableOp(
+      { op: 'doc_move', doc: did, dst_gid },
+      { msg: dst_gid === '__exclude__' ? '已移出对外目录' : dst_gid === '__new__' ? '已拆出独立成组' : '已调整所属证据组' },
+    ),
+  resetgroups: () => {
     if (!confirm('恢复为系统自动智能分组？你手动调整的组名、顺序和证明目的将被重置。')) return
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'reset_groups' }))
-    d = byId(d.id) || c.docs[0]
-    clearEvEditState()
-    draw(true)
-    actions.deliverables()
-    toast('已恢复系统智能分组')
+    return runDeliverableOp({ op: 'reset_groups' }, { msg: '已恢复系统智能分组', resetEdit: true })
   },
-  togglegap: async (encKey, flag) => {
-    const key = decodeURIComponent(encKey)
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'gap_check', key, done: flag === '1' }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-  },
-  addgap: async () => {
+  togglegap: (encKey, flag) =>
+    runDeliverableOp({ op: 'gap_check', key: decodeURIComponent(encKey), done: flag === '1' }),
+  addgap: () => {
     const q = $('#newGapInput')?.value.trim()
     if (!q) return toast('请先填写需要核实的问题')
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'add_gap', question: q }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-    toast('已加入补证核实清单')
+    return runDeliverableOp({ op: 'add_gap', question: q }, { msg: '已加入补证核实清单' })
   },
-  delgap: async (encKey) => {
-    const key = decodeURIComponent(encKey)
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'remove_gap', key }))
-    d = byId(d.id) || c.docs[0]
-    draw(true)
-    actions.deliverables()
-  },
+  delgap: (encKey) => runDeliverableOp({ op: 'remove_gap', key: decodeURIComponent(encKey) }),
   copygaps: async () => {
     const qs = (c.deliverables?.internal?.client_questions || []).filter((q) => !q.done)
     if (!qs.length) return toast('当前没有未完成的补证问题')
@@ -1500,24 +1479,8 @@ Object.assign(actions, {
     await navigator.clipboard.writeText(txt)
     toast(`已复制 ${qs.length} 条补证问题，可直接粘贴发给委托人`)
   },
-  dldeliv: (kind) => {
-    const a = document.createElement('a')
-    a.href = `/api/${c.id}/deliverables/export/${kind}?v=${c.version}`
-    a.download = ''
-    document.body.append(a)
-    a.click()
-    a.remove()
-    scheduleExportRefresh(600)
-  },
-  dlfacts: (fmt) => {
-    const a = document.createElement('a')
-    a.href = `/api/${c.id}/facts/export/${fmt}?v=${c.version}`
-    a.download = ''
-    document.body.append(a)
-    a.click()
-    a.remove()
-    scheduleExportRefresh(600)
-  },
+  dldeliv: (kind) => triggerExportDownload(`/api/${c.id}/deliverables/export/${kind}?v=${c.version}`, 600),
+  dlfacts: (fmt) => triggerExportDownload(`/api/${c.id}/facts/export/${fmt}?v=${c.version}`, 600),
   openjob: (jid) => {
     const j = trackedJobs.get(jid)
     if (!j?.result?.cid) return
@@ -2911,15 +2874,7 @@ Object.assign(actions, {
     await openIssuesModal(true)
     toast(action === 'confirm_irrelevant' ? '已记录确认无关并留痕（底层 OCR 变动将自动标过期）' : '已标记暂留待核')
   },
-  dldraft: () => {
-    const a = document.createElement('a')
-    a.href = `/api/${c.id}/draft/export/docx?v=${c.version}`
-    a.download = ''
-    document.body.append(a)
-    a.click()
-    a.remove()
-    scheduleExportRefresh(800)
-  },
+  dldraft: () => triggerExportDownload(`/api/${c.id}/draft/export/docx?v=${c.version}`, 800),
 })
 window.onhashchange = () => {
   if (isEvEditDirty()) {

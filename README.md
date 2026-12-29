@@ -58,10 +58,12 @@ swiftc vision.swift -O -o vision
 ### 3. 运行回归测试
 
 ```sh
-for f in test_flow.py test_evidence.py test_reading.py test_layout.py test_p1.py test_step2.py test_reorganize.py test_opt_steps.py test_mode_a.py test_step_a.py test_step_b.py test_step_c.py; do
+for f in test_*.py; do
   .venv/bin/python "$f" || exit 1
 done
 node --check static/reader.js
+# 可选（若本机已安装 playwright）：
+# NODE_PATH=<playwright_parent_dir> node test_reader_ui.cjs
 ```
 
 ---
@@ -70,13 +72,17 @@ node --check static/reader.js
 
 | 文件 / 目录 | 说明 |
 |---|---|
-| `app.py` | 本机 Flask 服务与全部 HTTP API |
-| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | 原件导入、渲染、Vision + 离线 PaddleOCR 融合 |
-| `evidence.py` / `layout.py` / `reading.py` / `chat_summary.py` | 版面识别、段落聚合、重点排序与聊天梳理 |
+| `core.py` | 集中配置与公共底座（品牌色令牌、防越权词表、原子 JSON 读写、显式 A4 Word 与 ZIP 归一化） |
+| `app.py` / `jobs.py` | 本机多线程 Flask 服务、乐观锁与分案卷锁、统一导出封装、标准库后台任务队列 |
+| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | 原件导入、渲染、Vision + 离线禁网 PaddleOCR 融合与低置信度降噪 |
+| `evidence.py` / `layout.py` / `reading.py` / `chat_summary.py` | 版面识别、段落聚合、重点排序与会话级聊天梳理 |
 | `ai_runner.py` / `local_ai.py` | 本机 MLX 流式推理调度器（带超时保护与回退） |
-| `cross_audit.py` / `case_facts.py` / `decisions.py` / `facts_export.py` | 跨材料核查、通用全案事实底座、律师裁决层与三格式导出 |
-| `llm_bridge.py` / `facts_cli.py` / `reorganize.py` | 可选外部模型桥接、CLI 精读工具与非破坏性重新整理 |
+| `cross_audit.py` / `case_facts.py` / `decisions.py` / `facts_export.py` | 跨材料核查、通用全案事实底座（`case-facts/1`）、律师裁决层与事实交付三格式导出 |
+| `snapshot.py` / `coverage.py` / `ledger.py` | WP1–WP3 信任底盘：三受众硬隔离只读快照、五层覆盖账本与异常队列、多凭证防重与跨合同分配台账 |
+| `deliverables.py` / `drafts.py` | WP4 交付底座：智能分组《证据目录》、委托人补证清单、内部核验底稿、6 列争点核验表与单案由 Word 初稿 |
+| `llm_bridge.py` / `facts_cli.py` / `reorganize.py` / `p1_benchmark.py` | 显式外发授权与审计桥接、CLI 精读工具、非破坏性重新整理、长卷陷阱与盲测评分基准 |
 | `static/` | 原生前端界面（`index.html`、`reader.js`、`reader.css` 等，无构建步骤） |
+| `test_*.py` / `reader_ui_fixture.py` / `test_reader_ui.cjs` | 20 组 Python 回归测试套件 + Playwright 端到端 UI 核验脚本（纯合成隔离样例） |
 | `samples/` / `示例文书/` / `packs/` / `word/` | 纯合成模拟案卷样例与旧版买卖合同演示模块 |
 | `AGENTS.md` | AI 编程助手与工程协作约束、数据契约及隐私红线 |
 | `DESIGN.md` | 视觉交互设计系统（Design Tokens / 叠层规范）与系统架构 |

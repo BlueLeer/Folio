@@ -34,18 +34,17 @@
 
 | 模块 | 职责 | 修改约束 |
 |---|---|---|
-| `app.py` | Flask 路由、乐观锁 `X-Version`、分案卷锁 `_case_lock`、侧车导出状态与后台任务入口 | 所有写操作须校验 `X-Case: local` 与 `X-Version`；耗时任务支持 `?async=1` 返回 `202`；`split/merge/ocr/meta` 须触发 `rebind_case_facts` |
-| `jobs.py` | 标准库 `ThreadPoolExecutor` 轻量后台任务队列 | 零第三方依赖；异常隔离绝不拖垮主服务 |
-| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | PDF/DOCX/图片扫描渲染、Apple Vision + 离线禁网 PaddleOCR 融合 | PaddleOCR 须保持 `sandbox-exec` 禁网隔离；保留人工修订行 `original` |
+| `core.py` | 集中公共底座：品牌常量与设计色令牌、`LOADED_GUARD_RE`、原子 JSON 读写、显式 A4 Word 创建与 ZIP 归一化 | 跨模块共享的 Word 封装、色值、防越权词表与导出文件名清洗必须统一放此处，禁止各文件重复抄写 |
+| `app.py` / `jobs.py` | Flask 路由、乐观锁 `X-Version`、分案卷锁 `_case_lock`、统一 `_send_tracked_export` 导出封装、标准库后台任务队列 | 所有写操作须校验 `X-Case: local` 与 `X-Version`；耗时任务支持 `?async=1` 返回 `202`；`split/merge/ocr/meta` 须触发 `rebind_case_facts` |
+| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | PDF/DOCX/图片扫描渲染、Apple Vision + 离线禁网 PaddleOCR 融合与置信度校准 | PaddleOCR 须保持 `sandbox-exec` 禁网隔离；保留人工修订行 `original` |
 | `evidence.py` / `layout.py` / `reading.py` / `chat_summary.py` | 单材料版面解析、段落聚合、重点排序与会话级聊天梳理 | **禁止为单个案件打硬编码正则补丁**；系统/昵称噪声只标 `meta_noise=True`，绝不删原文 |
 | `ai_runner.py` / `local_ai.py` | 本机 MLX 流式调度器（默认 `Qwen3-8B-4bit`，自动回退 `qwen`） | 超时必须保留已完成的部分结果并安全降级到确定性规则 |
-| `cross_audit.py` | 多页 PDF 分型、可逆拍照合同归组与确定性跨材料线索 | 仅作中性复查提示，不自动合并原件或下法律结论 |
-| `case_facts.py` | 模式 A 跨案由通用事实底座（`case-facts/1`、行号强校验、零正则冲突引擎、AST 算术校验、定点 `redo`、增量合并与重绑） | **必须保持案由无关**；严禁引入绑定单一案由的硬编码逻辑 |
-| `decisions.py` | 持久化律师裁决层（锚点重匹配、全选项实时 OCR 指纹、`active/stale/unmatched/resolved/reverted`、不可变 `changes`） | 不得依赖 `F01/F02` 易变编号做匹配；OCR 修订后须实时感知并标 `stale` |
-| `facts_export.py` | 单一数据源多视图模型（`build_delivery_model`）、显式 A4 `.docx`、零外链离线 `.html`、防 HTML 注入 `.md` 与侧车 `exports.json` | 网页 4 视图与 3 种导出文件必须共用同一数据源；`.docx` 保持字节级可复现 |
-| `llm_bridge.py` / `facts_cli.py` / `reorganize.py` | 可选 OpenAI 兼容/Ollama 桥接、CLI 导出/导入工具、非破坏性重新整理与改前对比 | 外部调用默认关闭；CLI 禁止硬编码真实案卷 ID |
-| `static/reader.js` / `static/reader.css` / `static/index.html` | 三栏阅卷界面、原图双向事实标注叠层、4 标签全案事实工作台、非阻塞任务浮窗 | 无打包构建步骤；修改 JS 后必跑 `node --check`；遵守 `DESIGN.md` 中的层级与滚动保持约定 |
-| `skeleton.py` / `packs/` / `word/` / `static/app.js` / `classic.html` | 早期 `/classic` 买卖合同卖方追款演示流 | 仅做向后兼容维护（`test_flow.py` 保护），**新功能一律建在 `docs[].items + case_facts + decisions` 新底座上**，禁止继续往 `/classic` 堆新特性 |
+| `cross_audit.py` / `case_facts.py` / `decisions.py` | 跨材料线索、模式 A 通用事实底座（`case-facts/1`）与持久化律师裁决层 | **保持案由无关**；不得依赖 `F01/F02` 易变编号匹配；OCR 修订后须实时感知并标 `stale` |
+| `snapshot.py` / `coverage.py` / `ledger.py` | WP1–WP3 信任底盘：三受众硬隔离只读快照、五层覆盖账本与异常队列、多凭证防重与跨合同分配台账 | 所有对外导出必须经由 `snapshot.resolve_case_snapshot(..., audience="external"|"client_checklist")`；侧车写入绝不污染 `case.json` |
+| `deliverables.py` / `drafts.py` / `facts_export.py` | 统一交付层：智能分组《证据目录》、委托人补证清单、内部核验底稿、6 列争点核验表、单案由 Word 初稿与全案事实三格式导出 | 必须复用 `core.new_a4_doc` 与 `core.save_docx_bytes` 保持 A4 与字节级可复现；网页与导出共用同一数据源 |
+| `llm_bridge.py` / `facts_cli.py` / `reorganize.py` / `p1_benchmark.py` | 显式外发授权与 `outbound_audit.jsonl` 审计、CLI 精读工具、非破坏性重新整理、长卷陷阱与盲测基准 | 外部调用默认关闭，审计日志严禁落盘原始正文；CLI 禁止硬编码真实案卷 ID |
+| `static/reader.js` / `static/reader.css` / `static/index.html` | 三栏阅卷界面、原图双向事实标注叠层、「3 主入口 + 1 管理菜单」顶栏、争点 4 级预览、非阻塞任务浮窗 | 无打包构建步骤；修改 CSS 须优先复用 `:root` 设计令牌，禁止内联散落样式；修改 JS 后必跑 `node --check` |
+| `skeleton.py` / `packs/` / `word/` / `static/app.js` / `classic.html` | 早期 `/classic` 买卖合同卖方追款演示流 | 仅做向后兼容维护（`test_flow.py` 保护），**新功能一律建在新底座上**，禁止继续往 `/classic` 堆新特性 |
 
 ---
 
@@ -60,9 +59,9 @@
 ## 5. 改动与验证工作流（强制执行）
 
 1. **先写或更新回归测试**：任何核心逻辑、边界条件或 bug 修复，必须同步补充合成用例测试。
-2. **全量回归 + 语法校验**：提交前必须全部通过：
+2. **全量回归 + 语法校验**：提交前必须全部通过（当前共 20 组 Python 测试 + 前端语法校验）：
    ```sh
-   for f in test_p0.py test_flow.py test_evidence.py test_reading.py test_layout.py test_p1.py test_step2.py test_reorganize.py test_opt_steps.py test_mode_a.py test_step_a.py test_step_b.py test_step_c.py; do
+   for f in test_*.py; do
      .venv/bin/python "$f" || exit 1
    done
    node --check static/reader.js

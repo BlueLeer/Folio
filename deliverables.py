@@ -15,21 +15,14 @@
 """
 
 import hashlib
-import io
 import json
 import re
-from datetime import datetime
-
-from docx import Document
-from docx.oxml import OxmlElement, parse_xml
-from docx.oxml.ns import nsdecls, qn
-from docx.shared import Mm, Pt
 
 import chat_summary
+import core
 import cross_audit
 import decisions
 import evidence
-import facts_export
 import reading
 
 EVIDENCE_FORMS = (
@@ -818,45 +811,8 @@ def deliverable_fingerprint(case, kind, *, _base=None, case_dir=None):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _new_a4_doc(title):
-    doc = Document()
-    for sec in doc.sections:
-        sec.page_width = Mm(210)
-        sec.page_height = Mm(297)
-        sec.top_margin = Mm(25.4)
-        sec.bottom_margin = Mm(25.4)
-        sec.left_margin = Mm(22.0)
-        sec.right_margin = Mm(22.0)
-    fixed_dt = datetime(2020, 1, 1, 0, 0, 0)
-    doc.core_properties.author = "理卷 · Folio"
-    doc.core_properties.title = title
-    doc.core_properties.created = fixed_dt
-    doc.core_properties.modified = fixed_dt
-    style = doc.styles["Normal"]
-    style.font.name = "Songti SC"
-    style.font.size = Pt(10.5)
-    return doc
-
-
-def _style_docx_table(tbl, col_widths_mm):
-    """统一专业律所 Word 表格排版：显式 A4 列宽、墨绿浅底表头、跨页自动重复表头行与清晰字号。"""
-    tbl.autofit = False
-    # 表头行跨页自动重复（tblHeader）+ 墨绿浅底 #E8F3EF + 加粗
-    tr_pr = tbl.rows[0]._tr.get_or_add_trPr()
-    tr_pr.append(OxmlElement("w:tblHeader"))
-    for r_idx, row in enumerate(tbl.rows):
-        for c_idx, cell in enumerate(row.cells):
-            if c_idx < len(col_widths_mm):
-                cell.width = Mm(col_widths_mm[c_idx])
-            if r_idx == 0:
-                tc_pr = cell._tc.get_or_add_tcPr()
-                tc_pr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="E8F3EF"/>'))
-            for para in cell.paragraphs:
-                for run in para.runs:
-                    run.font.name = "Songti SC"
-                    run.font.size = Pt(9.5)
-                    if r_idx == 0:
-                        run.bold = True
+_new_a4_doc = core.new_a4_doc
+_style_docx_table = core.style_docx_table
 
 
 def export_evidence_docx(case, *, _base=None):
@@ -910,9 +866,7 @@ def export_evidence_docx(case, *, _base=None):
         "（本目录由「理卷 · Folio」按证据组辅助整理，仅作律师起草与核对初稿；脱离工作台后不自动同步更新，请以承办律师最终签核版本为准。）"
     )
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return facts_export._normalize_docx_zip(buf.getvalue())
+    return core.save_docx_bytes(doc)
 
 
 def export_internal_docx(case, *, _base=None):
@@ -983,9 +937,7 @@ def export_internal_docx(case, *, _base=None):
                 f"• {ex['doc_id']} · {ex['title']}（{ex['pages']} 页）" + (f" — {ex['reason']}" if ex.get("reason") else "")
             )
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return facts_export._normalize_docx_zip(buf.getvalue())
+    return core.save_docx_bytes(doc)
 
 
 def export_client_checklist_docx(case, *, _base=None):
@@ -1014,9 +966,7 @@ def export_client_checklist_docx(case, *, _base=None):
     doc.add_paragraph("")
     doc.add_paragraph("（本清单由承办律师根据现有材料整理，请按序回复或补充相应材料原件/清晰扫描件。）")
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return facts_export._normalize_docx_zip(buf.getvalue())
+    return core.save_docx_bytes(doc)
 
 
 def _materialize_groups(case):

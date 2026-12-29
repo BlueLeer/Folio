@@ -12,16 +12,12 @@
 
 import hashlib
 import html
-import io
 import json
 import re
-import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from docx import Document
-from docx.shared import Mm, Pt
-
+import core
 import decisions
 
 
@@ -476,17 +472,7 @@ def export_md(case, *, _base=None):
     return "\n".join(lines) + "\n"
 
 
-def _normalize_docx_zip(raw_bytes):
-    """固定 ZIP 成员时间戳与顺序，使同输入跨时间生成的 .docx 文件 SHA-256 字节级一致。"""
-    src = io.BytesIO(raw_bytes)
-    dst = io.BytesIO()
-    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for name in sorted(zin.namelist()):
-            data = zin.read(name)
-            zi = zipfile.ZipInfo(filename=name, date_time=(2020, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zout.writestr(zi, data)
-    return dst.getvalue()
+_normalize_docx_zip = core.normalize_docx_zip
 
 
 def export_docx(case, *, _base=None):
@@ -502,23 +488,7 @@ def export_docx(case, *, _base=None):
     )
     dv = m["decision_view"]
 
-    doc = Document()
-    for sec in doc.sections:
-        sec.page_width = Mm(210)
-        sec.page_height = Mm(297)
-        sec.top_margin = Mm(25.4)
-        sec.bottom_margin = Mm(25.4)
-        sec.left_margin = Mm(25.4)
-        sec.right_margin = Mm(25.4)
-    fixed_dt = datetime(2020, 1, 1, 0, 0, 0)
-    doc.core_properties.author = "理卷 · Folio"
-    doc.core_properties.title = f"{m['case_name']} · 案件事实与核查交付稿"
-    doc.core_properties.created = fixed_dt
-    doc.core_properties.modified = fixed_dt
-
-    style = doc.styles["Normal"]
-    style.font.name = "Songti SC"
-    style.font.size = Pt(10.5)
+    doc = core.new_a4_doc(f"{m['case_name']} · 案件事实与核查交付稿", lr_mm=25.4, tb_mm=25.4)
 
     doc.add_heading(f"{m['case_name']} · 案件事实与核查交付稿", level=1)
     doc.add_paragraph(
@@ -579,9 +549,7 @@ def export_docx(case, *, _base=None):
         for u in dv["unmatched"]:
             doc.add_paragraph(f"• 【未匹配历史裁决】{u.get('topic', '')}：{u.get('stale_reason', '')}")
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return _normalize_docx_zip(buf.getvalue())
+    return core.save_docx_bytes(doc)
 
 
 def export_html(case, *, _base=None):
@@ -666,6 +634,7 @@ def export_html(case, *, _base=None):
             f"<div class='card'><div class='tl-head'><b>【未匹配历史裁决】{e(u.get('topic', ''))}</b><span class='tag danger'>未自动归档</span></div><p>{e(u.get('stale_reason', ''))}</p></div>"
         )
 
+    col = core.BRAND_COLORS
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -673,28 +642,28 @@ def export_html(case, *, _base=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{e(m['case_name'])} · 离线案件看板</title>
 <style>
-body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Songti SC",sans-serif;margin:0;background:#f7f8f6;color:#1d2b26;line-height:1.55}}
-header{{background:#fff;border-bottom:1px solid #dfe5e1;padding:18px 28px}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Songti SC",sans-serif;margin:0;background:{col['surface']};color:{col['ink']};line-height:1.55}}
+header{{background:#fff;border-bottom:1px solid {col['line']};padding:18px 28px}}
 h1{{margin:0 0 6px;font-size:20px}}
-.meta{{color:#53665f;font-size:13px}}
-nav{{display:flex;gap:8px;padding:12px 28px;background:#fff;border-bottom:1px solid #dfe5e1;flex-wrap:wrap}}
-nav button{{padding:7px 14px;border:1px solid #cfd9d3;border-radius:8px;background:#fff;cursor:pointer;font-size:13px;color:#274037}}
-nav button.on{{background:#1c5d48;color:#fff;border-color:#1c5d48}}
+.meta{{color:{col['sub']};font-size:13px}}
+nav{{display:flex;gap:8px;padding:12px 28px;background:#fff;border-bottom:1px solid {col['line']};flex-wrap:wrap}}
+nav button{{padding:7px 14px;border:1px solid #cfd9d3;border-radius:8px;background:#fff;cursor:pointer;font-size:13px;color:{col['ink']}}}
+nav button.on{{background:{col['accent']};color:#fff;border-color:{col['accent']}}}
 main{{max-width:1120px;margin:20px auto;padding:0 24px 48px}}
-.pane{{display:none;background:#fff;border:1px solid #dfe5e1;border-radius:12px;padding:20px 24px}}
+.pane{{display:none;background:#fff;border:1px solid {col['line']};border-radius:12px;padding:20px 24px}}
 .pane.on{{display:block}}
-h2{{margin:0 0 12px;font-size:17px;border-left:4px solid #1c5d48;padding-left:10px}}
-h3{{margin:16px 0 8px;font-size:14.5px;color:#1c5d48}}
+h2{{margin:0 0 12px;font-size:17px;border-left:4px solid {col['accent']};padding-left:10px}}
+h3{{margin:16px 0 8px;font-size:14.5px;color:{col['accent']}}}
 .tl-item{{display:grid;grid-template-columns:130px 1fr;gap:14px;padding:10px 0;border-bottom:1px solid #eef2ef}}
-.tl-date{{font-weight:600;color:#1c5d48;font-size:13px}}
+.tl-date{{font-weight:600;color:{col['accent']};font-size:13px}}
 .tl-head{{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}}
 .rec{{font-size:13px;color:#41544d;margin-top:4px}}
-.tag{{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#eaf3ef;color:#1c5d48;margin-left:4px}}
-.tag.agr{{background:#ebf1f8;color:#2b547e}}
-.tag.est{{background:#f3e8ff;color:#6b21a8}}
-.tag.warn{{background:#fcf4e3;color:#8a5612}}
-.tag.ok{{background:#e3f4ec;color:#166534}}
-.tag.danger{{background:#fde8e8;color:#9b1c1c}}
+.tag{{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:{col['tint']};color:{col['accent']};margin-left:4px}}
+.tag.agr{{background:{col['agr_bg']};color:{col['agr_fg']}}}
+.tag.est{{background:{col['est_bg']};color:{col['est_fg']}}}
+.tag.warn{{background:{col['warn_bg']};color:{col['warn_fg']}}}
+.tag.ok{{background:{col['ok_bg']};color:{col['ok_fg']}}}
+.tag.danger{{background:{col['danger_bg']};color:{col['danger_fg']}}}
 .table-wrap{{overflow-x:auto}}
 table{{width:100%;border-collapse:collapse;font-size:12.5px}}
 th,td{{border:1px solid #dce3df;padding:7px 8px;vertical-align:top;text-align:left}}

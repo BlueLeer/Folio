@@ -25,15 +25,14 @@ import hashlib
 import json
 import re
 
+import core
 import decisions
 import evidence
 import reading
 
 AUDIENCES = ("internal", "external", "client_checklist")
 
-_LOADED_GUARD = re.compile(
-    r"违约(?!金|责任|条款|成本|利息)|恶意|拒不|故意|非法|欺诈|虚假|抵赖|狡辩|无理|已证实|构成工伤|必然|确系|违法解除|合法解除"
-)
+_LOADED_GUARD = core.LOADED_GUARD_RE
 
 # 字段最终解释权矩阵（程序可检视、测试可断言）
 AUTHORITY_MATRIX = {

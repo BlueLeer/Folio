@@ -17,16 +17,10 @@
 """
 
 import hashlib
-import io
 import json
 import re
-from datetime import datetime
 
-from docx import Document
-from docx.shared import Mm, Pt
-
-import deliverables
-import facts_export
+import core
 import ledger
 import snapshot
 
@@ -591,7 +585,7 @@ def export_sales_draft_docx(case, *, case_dir=None, _base=None):
     gate = ext["pending_gate"]
     lsum = led["summary"]
 
-    doc = deliverables._new_a4_doc(f"{ext['case_name']} · 民事起诉状初稿（买卖合同货款纠纷）")
+    doc = core.new_a4_doc(f"{ext['case_name']} · 民事起诉状初稿（买卖合同货款纠纷）")
     doc.add_heading("民 事 起 诉 状（卖方货款纠纷初稿）", level=1)
     doc.add_paragraph(
         f"案卷名称：{ext['case_name']} ｜ 版本：v{ext['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 快照修订：{ext['revision'][:8]}"
@@ -685,7 +679,7 @@ def export_sales_draft_docx(case, *, case_dir=None, _base=None):
                 if tx["direction"] == "refund"
                 else f"已分 {ledger.format_fen(tx['allocated_fen'])} / 未分 {ledger.format_fen(tx['unallocated_fen'])}"
             )
-        deliverables._style_docx_table(tbl, [24, 22, 16, 22, 48, 34])
+        core.style_docx_table(tbl, [24, 22, 16, 22, 48, 34])
 
     if stmt_facts or led["stmt_only_vouchers"]:
         doc.add_paragraph(
@@ -723,6 +717,4 @@ def export_sales_draft_docx(case, *, case_dir=None, _base=None):
         "脱离工作台后不自动同步更新，最终提交内容由承办律师独立审定签核。）"
     )
 
-    buf = io.BytesIO()
-    doc.save(buf)
-    return facts_export._normalize_docx_zip(buf.getvalue())
+    return core.save_docx_bytes(doc)
