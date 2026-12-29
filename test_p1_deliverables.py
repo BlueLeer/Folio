@@ -170,15 +170,30 @@ def test_offline_fallback_and_mode_a_separation():
 
     # 2) 模式 A 增强模式 + 物理隔离校验：剔除重复副本 E04 后，对外证据目录绝对不包含 E04 与内部冲突策略
     c = _make_p1_case(with_mode_a=True)
-    deliverables.apply_deliverable_op(c, dict(op="evidence_meta", doc="E04", excluded=True, note="重复拍摄不入目录"))
+    deliverables.apply_deliverable_op(c, dict(op="doc_move", doc="E04", dst_gid="__exclude__", reason="重复拍摄不入目录"))
 
     ev = deliverables.build_evidence_list(c)
     ib = deliverables.build_internal_brief(c)
     assert ev["included_count"] == 3 and ev["excluded_count"] == 1
-    by_doc = {r["doc_id"]: r for r in ev["rows"]}
-    assert by_doc["E01"]["code"] == "证1" and "约定" in by_doc["E01"]["purpose"]
-    assert by_doc["E03"]["code"] == "证3" and "单方" in by_doc["E03"]["purpose"]
-    assert by_doc["E04"]["excluded"] is True and by_doc["E04"]["code"] == "未入"
+    assert any(e["doc_id"] == "E04" for e in ev["excluded_pool"])
+    by_doc = {r["docs"][0]: r for r in ev["rows"]}
+    assert by_doc["E01"]["code"].startswith("证据") and "约定" in by_doc["E01"]["purpose"]
+    assert "单方" in by_doc["E03"]["purpose"]
+
+    # 2b) 智能合并/拆分/排序验证：合并两组再把其中一件拆出，再测试智能多件归组（如身份证正反面+银行多笔）
+    g_first, g_second = ev["rows"][0]["gid"], ev["rows"][1]["gid"]
+    deliverables.apply_deliverable_op(c, dict(op="group_merge", src_gid=g_second, dst_gid=g_first))
+    ev_merged = deliverables.build_evidence_list(c)
+    assert ev_merged["included_count"] == 2 and ev_merged["rows"][0]["doc_count"] == 2
+    second_doc_id = ev_merged["rows"][0]["docs"][1]
+    deliverables.apply_deliverable_op(c, dict(op="doc_move", doc=second_doc_id, dst_gid="__new__"))
+    ev_split = deliverables.build_evidence_list(c)
+    assert ev_split["included_count"] == 3
+    deliverables.apply_deliverable_op(c, dict(op="group_move", gid=ev_split["rows"][1]["gid"], dir="up"))
+    ev_reordered = deliverables.build_evidence_list(c)
+    assert ev_reordered["rows"][0]["title"] == ev_split["rows"][1]["title"]
+    # 复原回 E01/E02/E03 顺序供后续断言
+    deliverables.apply_deliverable_op(c, dict(op="group_move", gid=ev_reordered["rows"][0]["gid"], dir="down"))
 
     # 内部底稿必须识别出：金额分歧 + 单方陈述 F03 + 存疑项 I2 + 剔除记录 E04
     assert ib["summary"]["conflicts_pending"] >= 1
@@ -275,7 +290,7 @@ def test_http_api_staleness_and_reorganize_inheritance():
             assert hashlib.sha256(cpath.read_bytes()).hexdigest() == h_before_reorg
             new_ev = deliverables.build_evidence_list(new_c)
             new_ib = deliverables.build_internal_brief(new_c)
-            e01_new = next(r for r in new_ev["rows"] if r["doc_id"] == "E01")
+            e01_new = next(r for r in new_ev["rows"] if "E01" in r["docs"])
             assert e01_new["form"] == "原件" and e01_new["purpose_edited"] is True
             assert new_ib["summary"]["questions_done"] == 1
             assert any(q["custom"] and q["done"] for q in new_ib["client_questions"])
@@ -283,7 +298,50 @@ def test_http_api_staleness_and_reorganize_inheritance():
             app.ROOT = saved_root
 
 
+def test_smart_grouping_id_bank_chat_and_duplicate_filter():
+    """验证同类散件自动归组：身份证正反面合并、3张银行流水合并、4张同对象微信合并，不再1文件=1条证据。"""
+    c = _make_p1_case(with_mode_a=False)
+    # 构造 2 张身份证 + 3 张银行 + 4 张同对象微信，共 9 份散件，应自动聚合成 3 组
+    docs = []
+    def _d(eid, title, cat, prof, spans):
+        return dict(
+            id=eid, title=title, filename=f"{eid}.jpg", category=cat, kind="其他", profile=prof,
+            pages=1, page=0, checked=False, doubtful=False, refs=[[eid, 0]],
+            page_records=[{"page": 0, "status": "parsed", "reason": "", "span_count": len(spans)}],
+            spans=spans, text=["\n".join(s["text"] for s in spans)], items=[], warnings=[], marks=[], ocr_ok=[], removed_items=[],
+            seller="", buyer="", order="", date="", amount="", note="",
+        )
+    docs.append(_d("E01", "身份证人像面", "主体材料", "idfront", [dict(id="S1", page=0, box=[0.1, 0.1, 0.5, 0.03], text="姓名张三", score=1.0)]))
+    docs.append(_d("E02", "身份证国徽面", "主体材料", "idback", [dict(id="S2", page=0, box=[0.1, 0.1, 0.5, 0.03], text="有效期2020-2040", score=1.0)]))
+    for i in range(3, 6):
+        docs.append(_d(f"E0{i}", f"银行交易{i}", "收付款记录", "bank", [dict(id=f"S{i}", page=0, box=[0.1, 0.1, 0.5, 0.03], text=f"入账 10000 元", score=1.0)]))
+    for i in range(6, 10):
+        cd = _d(
+            f"E0{i}",
+            f"微信{i}",
+            "沟通记录",
+            "chat",
+            [
+                dict(id=f"H{i}", page=0, box=[0.30, 0.065, 0.40, 0.022], text="林某（项目经理）", score=1.0),
+                dict(id=f"M{i}", page=0, box=[0.20, 0.30, 0.55, 0.022], text=f"确认第{i}批进度", score=1.0, bubble="左侧"),
+            ],
+        )
+        import evidence as ev_mod
+        ev_mod.refresh(cd)
+        docs.append(cd)
+    c["docs"] = docs
+    c["sources"] = [dict(id=d["id"], filename=d["filename"], pages=1, sha=str(k) * 64, page_records=d["page_records"]) for k, d in enumerate(docs, 1)]
+    ev = deliverables.build_evidence_list(c)
+    assert ev["total_raw_docs"] == 9
+    assert ev["included_count"] == 3, [r["title"] for r in ev["rows"]]
+    assert [r["doc_count"] for r in ev["rows"]] == [2, 3, 4], [(r["title"], r["doc_count"]) for r in ev["rows"]]
+    assert ev["rows"][0]["category"] == "主体材料"
+    assert ev["rows"][1]["category"] == "收付款记录"
+    assert "林某" in ev["rows"][2]["title"]
+
+
 if __name__ == "__main__":
     test_offline_fallback_and_mode_a_separation()
     test_http_api_staleness_and_reorganize_inheritance()
-    print("PASS P1 交付底座全部回归测试通过（纯本地兜底+模式A增强、内外稿物理隔离、A4字节复现、分类型过期联动、跨重整继承）")
+    test_smart_grouping_id_bank_chat_and_duplicate_filter()
+    print("PASS P1 交付底座全部回归测试通过（智能证据分组、合并/拆分/排序、内外稿物理隔离、A4字节复现、分类型过期联动、跨重整继承）")

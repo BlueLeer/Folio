@@ -1,14 +1,17 @@
-"""P1 交付底座：跨案由通用「证据目录（拟对外）」与「内部核验底稿与补证清单（仅内部）」。
+"""P1 交付底座：跨案由通用「分组式证据目录（拟对外）」与「内部核验底稿与补证清单（仅内部）」。
 
-核心边界（严格遵循 BOUNDARIES.md）：
-1. 物理分离：对外《证据目录》绝不混入内部冲突分析、策略风险、未决分歧详情、批注或已剔除的重复副本；
-   内部《核验底稿与补证清单》首页醒目标注「仅限内部使用 · 严禁直接对外提交」。
-2. 双档兼容：无论案卷是否已完成模式 A 全案精读（case_facts），均可基于 docs[].items + evidence.audit
-   在纯本地断网环境下完整生成证据目录、内部核验底稿与给委托人的补证问题清单。
-3. 严守克制表述：自动生成的「拟证明事项」仅客观反映材料记载或已绑定事实，绝不升级定性或夹带法律评价词；
-   律师手工编辑的证明目的、证据形态与剔除状态保存在 case["evidence_meta"] 中，重新整理后完整继承。
-4. 确定性与过期联动：两份 .docx 均显式设置 A4 页面（210×297mm）并固定 ZIP 时间戳确保同输入字节级 SHA-256 一致；
-   每次事实、OCR、裁决或目录编辑变动，内容指纹即刻变化，工作台标明旧稿已过期。
+核心原则（符合中国大陆诉讼庭审实务与 BOUNDARIES.md）：
+1. 按「证据组」编排，而非“1个文件=1条证据”：
+   - 自动智能成组：身份证正反面合并、同对象微信/短信会话合并、多页拍照合同合并、银行流水合并、
+     考勤记录合并、医疗诊断与检查记录合并；疑似重复拍摄照片自动检出并默认放入“未入目录（疑似重复）”池待律师确认；
+   - 律师完全掌控：支持新建组、合并两组、将单件移入指定组、拆出单独成组、调整举证顺序、移出/恢复、
+     编辑组名/证据形态/证明目的/对外备注，以及一键重置智能分组；新增材料自动补入不漏件。
+2. 内外稿严格物理分离：
+   - 对外《证据目录》绝不混入内部冲突分析、策略风险、批注与未入目录材料；
+   - 内部《核验底稿与补证清单》首页醒目标注「仅限内部使用 · 严禁直接对外提交」，并完整记载未入目录材料原因。
+3. 双档兼容与确定性过期联动：
+   - 有/无 case_facts 均可完整生成；两份 A4 .docx 均字节级 SHA-256 可复现；
+   - 任何事实、OCR、裁决或分组/证明目的改动立即触发对应内容指纹变化，工作台标明旧稿过期。
 """
 
 import hashlib
@@ -20,7 +23,8 @@ from datetime import datetime
 from docx import Document
 from docx.shared import Mm, Pt
 
-import case_facts
+import chat_summary
+import cross_audit
 import decisions
 import evidence
 import facts_export
@@ -39,23 +43,38 @@ _LOADED_GUARD = re.compile(
     r"违约|恶意|拒不|故意|非法|欺诈|虚假|抵赖|狡辩|无理|已证实|构成工伤|必然|确系|违法解除|合法解除"
 )
 
+# 中国诉讼举证常见编排顺序：主体 → 合同 → 履行/考勤 → 收付款 → 沟通 → 医疗/损害 → 其他
+_CAT_ORDER = {
+    "主体材料": 10,
+    "合同协议": 20,
+    "履行交付": 30,
+    "考勤记录": 35,
+    "收付款记录": 40,
+    "沟通记录": 50,
+    "医疗记录": 60,
+    "其他材料": 80,
+}
 
-def _default_form(doc):
-    prof = doc.get("profile") or ""
-    if prof in ("chat", "sms", "bank", "attendance"):
+
+def _default_form_for_docs(docs):
+    profs = {d.get("profile") or "" for d in docs}
+    if profs and profs.issubset({"chat", "sms", "bank", "attendance"}):
         return "电子数据（原始载体待核）"
+    if profs & {"chat", "sms", "bank", "attendance"}:
+        return "电子数据及扫描件（待核原件）"
     return "扫描件/照片（待核原件）"
 
 
-def _source_summary(case, doc):
+def _source_summary_multi(case, docs):
     src_by_id = {s["id"]: s for s in case.get("sources") or []}
     grouped = []
-    for sid, pg in doc.get("refs") or []:
-        fname = (src_by_id.get(sid) or {}).get("filename") or sid
-        if grouped and grouped[-1][0] == fname:
-            grouped[-1][1].append(pg + 1)
-        else:
-            grouped.append((fname, [pg + 1]))
+    for doc in docs:
+        for sid, pg in doc.get("refs") or []:
+            fname = (src_by_id.get(sid) or {}).get("filename") or sid
+            if grouped and grouped[-1][0] == fname:
+                grouped[-1][1].append(pg + 1)
+            else:
+                grouped.append((fname, [pg + 1]))
     parts = []
     for fname, pgs in grouped:
         if len(pgs) == 1:
@@ -63,8 +82,8 @@ def _source_summary(case, doc):
         elif pgs == list(range(pgs[0], pgs[-1] + 1)):
             parts.append(f"{fname}（第{pgs[0]}-{pgs[-1]}页）")
         else:
-            parts.append(f"{fname}（第{','.join(str(x) for x in pgs)}页）")
-    return parts or [doc.get("filename") or doc.get("id", "")]
+            parts.append(f"{fname}（第{','.join(str(x) for x in pgs[:6])}{'…' if len(pgs) > 6 else ''}页）")
+    return parts or [d.get("filename") or d.get("id", "") for d in docs]
 
 
 def _neutral_text(s, limit=120):
@@ -73,15 +92,240 @@ def _neutral_text(s, limit=120):
     return t[:limit]
 
 
-def _default_purpose(doc, linked_facts):
-    """生成严格克制的拟证明事项初稿（绝不升级定性、不编造法律结论）。"""
-    title = doc.get("title") or doc.get("id") or "该材料"
+def _doc_richness(doc):
+    """在疑似重复拍摄的两张照片中，选择信息量更完整、更清晰的一张作为默认保留件。"""
+    items = doc.get("items") or []
+    txt_len = sum(len(t or "") for t in (doc.get("text") or []))
+    key_cnt = sum(1 for it in items if it.get("key"))
+    verify_cnt = sum(1 for it in items if it.get("verify"))
+    edited_cnt = sum(1 for it in items if it.get("edited"))
+    return (edited_cnt, len(items), key_cnt, -verify_cnt, txt_len, doc.get("id", ""))
+
+
+def _detect_duplicate_exclusions(case):
+    """基于 evidence.audit 中的“疑似重复”线索，自动挑出更完整件，返回 {dup_doc_id: reason}。"""
+    docs_by_id = {d["id"]: d for d in case.get("docs") or []}
+    dup_map = {}
+    for a in evidence.audit(case):
+        topic = a.get("topic") or ""
+        if "重复" not in topic:
+            continue
+        dids = []
+        for tg in a.get("targets") or []:
+            did = tg.get("doc")
+            if did and did in docs_by_id and did not in dids:
+                dids.append(did)
+        if len(dids) < 2:
+            continue
+        # 保留信息最完整的一张，其余标为疑似重复建议剔除（用户可随时恢复）
+        ranked = sorted(dids, key=lambda x: _doc_richness(docs_by_id[x]), reverse=True)
+        keeper = ranked[0]
+        for dup_id in ranked[1:]:
+            if dup_id not in dup_map:
+                dup_map[dup_id] = f"疑似与 {keeper}（{docs_by_id[keeper].get('title') or keeper}）重复拍摄，默认移出对外目录（可一键恢复）"
+    return dup_map
+
+
+def _clean_conv_title(raw_title):
+    t = str(raw_title or "").strip()
+    if not t or t.startswith("未命名") or len(t) <= 1:
+        return ""
+    # 过滤明显 OCR 乱码网名（含过多特殊符号或括号不成对）
+    if re.search(r"[/\\|@#$%^&*<>]", t) or (t.count("（") != t.count("）")):
+        return ""
+    return t[:20]
+
+
+def suggest_evidence_groups(case):
+    """按中国诉讼庭审惯例自动将原始散件聚合成「证据组」，并把疑似重复照片放入待确认剔除池。"""
+    docs = list(case.get("docs") or [])
+    docs_by_id = {d["id"]: d for d in docs}
+    dup_exclusions = _detect_duplicate_exclusions(case)
+    assigned = set(dup_exclusions.keys())
+    groups = []
+
+    def _add_group(title, category, doc_ids, order_hint=None):
+        clean_ids = [did for did in doc_ids if did in docs_by_id and did not in assigned]
+        if not clean_ids:
+            return
+        assigned.update(clean_ids)
+        gid = f"G{len(groups) + 1:02d}"
+        groups.append(
+            dict(
+                gid=gid,
+                title=title,
+                category=category,
+                docs=clean_ids,
+                form="",
+                purpose="",
+                note="",
+                excluded=False,
+                _order=order_hint if order_hint is not None else _CAT_ORDER.get(category, 80),
+            )
+        )
+
+    # 1) 身份证明（身份证正反面合并）
+    id_docs = [d["id"] for d in docs if d.get("profile") in ("idfront", "idback") and d["id"] not in assigned]
+    if id_docs:
+        _add_group("身份证明材料（身份证）", "主体材料", id_docs, 10)
+
+    # 2) 企业工商登记信息
+    biz_docs = [d["id"] for d in docs if d.get("profile") == "business" and d["id"] not in assigned]
+    if biz_docs:
+        _add_group("工商登记信息", "主体材料", biz_docs, 12)
+
+    # 3) 多页拍照合同/文件组（复用 cross_audit.detect_photo_contract_groups）
+    photo_groups = case.get("doc_groups") or cross_audit.detect_photo_contract_groups(case)
+    for pg in photo_groups or []:
+        dids = [x for x in (pg.get("docs") or []) if x in docs_by_id and x not in assigned]
+        if len(dids) >= 2:
+            g_title = str(pg.get("title") or "多页拍照合同").strip()
+            cat = docs_by_id[dids[0]].get("category") or "合同协议"
+            _add_group(f"{g_title}（共 {len(dids)} 页）", cat, dids, 20)
+
+    # 4) 考勤记录合并
+    att_docs = [d["id"] for d in docs if d.get("profile") == "attendance" and d["id"] not in assigned]
+    if att_docs:
+        _add_group(f"考勤记录（共 {len(att_docs)} 页）" if len(att_docs) > 1 else docs_by_id[att_docs[0]].get("title", "考勤记录"), "考勤记录", att_docs, 35)
+
+    # 5) 银行交易/收付款记录合并
+    bank_docs = [d["id"] for d in docs if d.get("profile") == "bank" and d["id"] not in assigned]
+    if bank_docs:
+        _add_group(f"银行交易记录（共 {len(bank_docs)} 笔）" if len(bank_docs) > 1 else docs_by_id[bank_docs[0]].get("title", "银行交易记录"), "收付款记录", bank_docs, 40)
+
+    # 6) 沟通记录（复用 chat_summary.group_conversations）
+    chat_docs_set = {d["id"] for d in docs if d.get("profile") in ("chat", "sms") and d["id"] not in assigned}
+    if chat_docs_set:
+        convs = chat_summary.group_conversations(case)
+        loose_chat_ids = []
+        for cv in convs:
+            c_dids = [did for did in (cv.get("docs") or []) if did in chat_docs_set and did not in assigned]
+            if not c_dids:
+                continue
+            ctype = cv.get("type") or "direct"
+            clean_name = _clean_conv_title(cv.get("title"))
+            if len(c_dids) >= 2 or (ctype == "group" and clean_name):
+                prefix = "短信记录" if ctype == "sms" else ("微信群聊记录" if ctype == "group" else "微信聊天记录")
+                label = f"{prefix}（{clean_name}，共 {len(c_dids)} 页）" if clean_name else f"{prefix}（共 {len(c_dids)} 页）"
+                _add_group(label, "沟通记录", c_dids, 50)
+            else:
+                loose_chat_ids.extend(c_dids)
+        # 其余零散单张聊天截图（未归入多人会话或乱码网名）合并为一组，避免每张截图占一条证据
+        rem_chat = [d["id"] for d in docs if d["id"] in chat_docs_set and d["id"] not in assigned]
+        all_loose = list(dict.fromkeys([x for x in loose_chat_ids if x not in assigned] + rem_chat))
+        if all_loose:
+            title = f"微信沟通记录截图（共 {len(all_loose)} 页）" if len(all_loose) > 1 else (docs_by_id[all_loose[0]].get("title") or "微信沟通记录截图")
+            _add_group(title, "沟通记录", all_loose, 52)
+
+    # 7) 医疗诊断与检查记录合并（病情证明 + DR/影像检查报告）
+    med_docs = [d["id"] for d in docs if d.get("profile") in ("certificate", "report") and d["id"] not in assigned]
+    if med_docs:
+        _add_group("医疗就诊与影像检查记录" if len(med_docs) > 1 else (docs_by_id[med_docs[0]].get("title") or "医疗记录"), "医疗记录", med_docs, 60)
+
+    # 8) 其余独立文书（合同、通知书、送货单、发票、其他）保持各自独立成组
+    for d in docs:
+        if d["id"] in assigned:
+            continue
+        cat = d.get("category") or "其他材料"
+        _add_group(d.get("title") or d["id"], cat, [d["id"]], _CAT_ORDER.get(cat, 25 if "合同" in (d.get("title") or "") else 70))
+
+    groups.sort(key=lambda g: (g.pop("_order", 80), g["docs"][0]))
+    for idx, g in enumerate(groups, 1):
+        g["gid"] = f"G{idx:02d}"
+
+    excluded = [
+        dict(doc_id=did, reason=reason)
+        for did, reason in sorted(dup_exclusions.items(), key=lambda kv: kv[0])
+    ]
+    return groups, excluded
+
+
+def _resolve_groups_state(case):
+    """返回当前生效的 (groups_spec, excluded_spec, is_custom)，确保新增材料永不静默丢失。"""
+    docs_by_id = {d["id"]: d for d in case.get("docs") or []}
+    custom_groups = case.get("evidence_groups")
+    custom_excluded = case.get("evidence_excluded")
+    if isinstance(custom_groups, list):
+        groups = []
+        seen = set()
+        for idx, g in enumerate(custom_groups, 1):
+            if not isinstance(g, dict):
+                continue
+            dids = [did for did in (g.get("docs") or []) if did in docs_by_id and did not in seen]
+            if not dids:
+                continue
+            seen.update(dids)
+            groups.append(
+                dict(
+                    gid=str(g.get("gid") or f"G{idx:02d}"),
+                    title=str(g.get("title") or docs_by_id[dids[0]].get("title") or dids[0]).strip(),
+                    category=str(g.get("category") or docs_by_id[dids[0]].get("category") or "其他材料").strip(),
+                    docs=dids,
+                    form=str(g.get("form") or "").strip(),
+                    purpose=str(g.get("purpose") or "").strip(),
+                    note=str(g.get("note") or "").strip(),
+                    excluded=bool(g.get("excluded")),
+                )
+            )
+        excluded = []
+        for ex in (custom_excluded or []):
+            if isinstance(ex, dict) and ex.get("doc_id") in docs_by_id and ex["doc_id"] not in seen:
+                seen.add(ex["doc_id"])
+                excluded.append(dict(doc_id=ex["doc_id"], reason=str(ex.get("reason") or "律师移出对外目录")))
+        # 补入任何新导入但尚未归组的材料（完整性守恒：零静默漏件）
+        for d in case.get("docs") or []:
+            if d["id"] not in seen:
+                seen.add(d["id"])
+                groups.append(
+                    dict(
+                        gid=f"G{len(groups) + 1:02d}",
+                        title=d.get("title") or d["id"],
+                        category=d.get("category") or "其他材料",
+                        docs=[d["id"]],
+                        form="",
+                        purpose="",
+                        note="",
+                        excluded=False,
+                    )
+                )
+        return groups, excluded, True
+
+    groups, excluded = suggest_evidence_groups(case)
+    # 兼容旧版单件 evidence_meta（如曾对某单件编辑过形态/证明目的/剔除）
+    meta_map = case.get("evidence_meta") if isinstance(case.get("evidence_meta"), dict) else {}
+    if meta_map:
+        excl_by_id = {e["doc_id"]: e for e in excluded}
+        for did, ov in meta_map.items():
+            if not isinstance(ov, dict) or did not in docs_by_id:
+                continue
+            if ov.get("excluded"):
+                for g in groups:
+                    if did in g["docs"]:
+                        g["docs"].remove(did)
+                if did not in excl_by_id:
+                    excl_by_id[did] = dict(doc_id=did, reason=str(ov.get("note") or "律师移出对外目录"))
+        groups = [g for g in groups if g["docs"]]
+        excluded = list(excl_by_id.values())
+        for g in groups:
+            if len(g["docs"]) == 1:
+                ov = meta_map.get(g["docs"][0]) or {}
+                if ov.get("form"):
+                    g["form"] = str(ov["form"])
+                if ov.get("purpose"):
+                    g["purpose"] = str(ov["purpose"])
+                if ov.get("note"):
+                    g["note"] = str(ov["note"])
+    return groups, excluded, False
+
+
+def _default_group_purpose(title, docs, linked_facts):
+    """为整个证据组生成严格克制的拟证明事项初稿（绝不升级定性、不夹带法律评价词）。"""
     if linked_facts:
         titles = []
         all_stmt = True
         all_agr = True
         for lf in linked_facts:
-            ft = _neutral_text(lf.get("title"), 32)
+            ft = _neutral_text(lf.get("title"), 30)
             if ft and ft not in titles:
                 titles.append(ft)
             if not lf.get("stmt_only"):
@@ -90,39 +334,47 @@ def _default_purpose(doc, linked_facts):
                 all_agr = False
         body = "；".join(titles[:4])
         if all_agr:
-            return f"反映《{title}》中关于“{body}”的约定内容（合同/文件约定，实际履行另核）。"
+            return f"反映本组《{title}》中关于“{body}”的约定内容（合同/文件约定，实际履行另核）。"
         if all_stmt:
-            return f"反映《{title}》中关于“{body}”的沟通/陈述记载（系单方或对话陈述，待结合其他证据核实）。"
-        return f"反映《{title}》记载的{body}等相关事实。"
+            return f"反映本组《{title}》中关于“{body}”的沟通/陈述记载（系单方或对话陈述，待结合其他证据核实）。"
+        return f"反映本组《{title}》记载的{body}等相关事实。"
 
-    # 纯本地离线兜底（尚无 case_facts）：从本件 key/非噪声 items 中提炼克制表述
-    items = [
-        it
-        for it in (doc.get("items") or [])
-        if not (it.get("values") or {}).get("meta_noise")
-    ]
-    chosen = [it for it in items if it.get("key")][:3] or items[:2]
-    if not chosen:
-        return f"反映《{title}》原件记载内容（待律师核定具体证明目的）。"
+    # 无 case_facts 时的纯本地兜底
+    profs = {d.get("profile") or "" for d in docs}
+    if profs <= {"idfront", "idback"}:
+        return "反映当事人的自然人身份信息（姓名、证件号码、住址等）。"
+    if profs == {"business"}:
+        return "反映相关企业的工商登记主体信息（名称、统一社会信用代码、法定代表人、住所等）。"
+    if profs == {"attendance"}:
+        return f"反映本组考勤页面（共 {len(docs)} 页）记载的进出场打卡及统计信息（统计口径以原件核对为准）。"
+    if profs == {"bank"}:
+        return f"反映本组银行交易截图（共 {len(docs)} 笔）记载的交易时间、户名及入账/转账金额（款项性质待核）。"
+    if profs <= {"certificate", "report"}:
+        return f"反映本组医疗文书（共 {len(docs)} 份）记载的就诊日期、检查情况、临床印象及处理建议。"
+    if profs <= {"chat", "sms"}:
+        return f"反映本组沟通记录（共 {len(docs)} 页）中双方往来陈述内容（发言人身份与事实真实性待结合其他证据核实）。"
+
     snippets = []
-    for it in chosen:
-        lbl = _neutral_text(it.get("title"), 18)
-        txt = _neutral_text(it.get("text"), 36)
-        if lbl and txt and lbl not in txt:
-            snippets.append(f"{lbl}（{txt}）")
-        elif txt:
-            snippets.append(txt)
-        elif lbl:
-            snippets.append(lbl)
-    joined = "；".join(snippets[:3])
-    if (doc.get("profile") or "") in ("chat", "sms"):
-        return f"反映《{title}》中的相关对话记载：{joined}（发言人身份与事实真实性待核）。"
-    return f"反映《{title}》记载的{joined}。"
+    for doc in docs:
+        items = [it for it in (doc.get("items") or []) if not (it.get("values") or {}).get("meta_noise")]
+        for it in ([x for x in items if x.get("key")][:2] or items[:1]):
+            txt = _neutral_text(it.get("text"), 32)
+            lbl = _neutral_text(it.get("title"), 16)
+            piece = f"{lbl}（{txt}）" if (lbl and txt and lbl not in txt) else (txt or lbl)
+            if piece and piece not in snippets:
+                snippets.append(piece)
+            if len(snippets) >= 3:
+                break
+        if len(snippets) >= 3:
+            break
+    if snippets:
+        return f"反映《{title}》记载的{'；'.join(snippets)}。"
+    return f"反映《{title}》原件记载内容（待律师核定具体证明目的）。"
 
 
 def build_evidence_list(case):
-    """构造新版跨案由通用「证据目录」视图模型（纯确定性，兼容有/无 case_facts）。"""
-    meta_map = case.get("evidence_meta") if isinstance(case.get("evidence_meta"), dict) else {}
+    """构造新版「分组式通用证据目录」视图模型（兼容有/无 case_facts，支持律师自由编组）。"""
+    docs_by_id = {d["id"]: d for d in case.get("docs") or []}
     cf = case.get("case_facts") if isinstance(case.get("case_facts"), dict) else {}
     facts_by_doc = {}
     for f in cf.get("facts") or []:
@@ -139,6 +391,7 @@ def build_evidence_list(case):
                         state=f.get("state", "occ"),
                         state_label=f.get("state_label", "已发生"),
                         stmt_only=bool(f.get("stmt_only")),
+                        doc=did,
                         page=r.get("page", 0),
                         item=r.get("item", ""),
                         sids=r.get("sids") or [],
@@ -146,7 +399,6 @@ def build_evidence_list(case):
                     )
                 )
 
-    # 冲突提示按 doc 索引（仅用于内部提醒「本件含待核项」，绝不把冲突分析写入对外证明目的）
     dv = decisions.reconcile(case)
     unresolved_docs = set()
     for t in dv["targets"]:
@@ -159,22 +411,34 @@ def build_evidence_list(case):
                 if tg.get("doc"):
                     unresolved_docs.add(tg["doc"])
 
+    groups_spec, excluded_spec, is_custom = _resolve_groups_state(case)
+
     rows = []
     seq = 0
-    excluded_count = 0
-    pending_docs = 0
-    unverified_items = 0
+    pending_groups = 0
+    total_included_docs = 0
+    total_included_pages = 0
 
-    for d in case.get("docs") or []:
-        did = d["id"]
-        ov = meta_map.get(did) if isinstance(meta_map.get(did), dict) else {}
-        excluded = bool(ov.get("excluded"))
-        linked = facts_by_doc.get(did, [])
-        items = d.get("items") or []
-        verify_cnt = sum(1 for it in items if it.get("verify"))
-        doubtful_cnt = sum(1 for it in items if it.get("status") == "doubtful")
-        recheck_cnt = sum(1 for it in items if it.get("recheck"))
-        checked = bool(d.get("checked")) and all(it.get("status") == "confirmed" for it in items)
+    for g in groups_spec:
+        gdocs = [docs_by_id[did] for did in g["docs"] if did in docs_by_id]
+        if not gdocs:
+            continue
+        linked = []
+        seen_fids = set()
+        for d in gdocs:
+            for lf in facts_by_doc.get(d["id"], []):
+                if lf["id"] not in seen_fids:
+                    seen_fids.add(lf["id"])
+                    linked.append(lf)
+
+        verify_cnt = sum(sum(1 for it in (d.get("items") or []) if it.get("verify")) for d in gdocs)
+        doubtful_cnt = sum(sum(1 for it in (d.get("items") or []) if it.get("status") == "doubtful") for d in gdocs)
+        recheck_cnt = sum(sum(1 for it in (d.get("items") or []) if it.get("recheck")) for d in gdocs)
+        all_checked = all(
+            bool(d.get("checked")) and all(it.get("status") == "confirmed" for it in (d.get("items") or []))
+            for d in gdocs
+        )
+        has_conflict = any(d["id"] in unresolved_docs for d in gdocs)
 
         review_reasons = []
         if verify_cnt:
@@ -183,49 +447,77 @@ def build_evidence_list(case):
             review_reasons.append(f"{doubtful_cnt} 项标记待核实")
         if recheck_cnt:
             review_reasons.append(f"{recheck_cnt} 项 OCR 修订待复核")
-        if did in unresolved_docs:
+        if has_conflict:
             review_reasons.append("关联跨材料分歧待裁决")
-        if not checked and not review_reasons:
-            review_reasons.append("尚未完成整件核对")
+        if not all_checked and not review_reasons:
+            review_reasons.append("组内尚有材料未整件确认")
 
-        form = str(ov.get("form") or "").strip() or _default_form(d)
-        custom_purpose = str(ov.get("purpose") or "").strip()
-        purpose = custom_purpose if custom_purpose else _default_purpose(d, linked)
-        note = str(ov.get("note") or "").strip()
+        pages = sum(int(d.get("pages") or len(d.get("refs") or []) or 1) for d in gdocs)
+        form = g["form"] or _default_form_for_docs(gdocs)
+        purpose = g["purpose"] or _default_group_purpose(g["title"], gdocs, linked)
+        excluded = bool(g.get("excluded"))
 
         if excluded:
-            excluded_count += 1
-            code = "未入"
             row_seq = 0
+            code = "未入"
         else:
             seq += 1
             row_seq = seq
-            code = f"证{seq}"
+            code = f"证据{seq}"
+            total_included_docs += len(gdocs)
+            total_included_pages += pages
             if review_reasons:
-                pending_docs += 1
-            unverified_items += verify_cnt + doubtful_cnt + recheck_cnt
+                pending_groups += 1
 
         rows.append(
             dict(
+                gid=g["gid"],
                 seq=row_seq,
                 code=code,
-                doc_id=did,
-                title=d.get("title") or did,
-                category=d.get("category") or "其他材料",
-                pages=int(d.get("pages") or len(d.get("refs") or []) or 1),
-                source_files=_source_summary(case, d),
+                doc_id=gdocs[0]["id"],
+                docs=[d["id"] for d in gdocs],
+                doc_count=len(gdocs),
+                doc_details=[
+                    dict(
+                        doc_id=d["id"],
+                        title=d.get("title") or d["id"],
+                        pages=int(d.get("pages") or len(d.get("refs") or []) or 1),
+                        checked=bool(d.get("checked")) and all(it.get("status") == "confirmed" for it in (d.get("items") or [])),
+                        verify_count=sum(1 for it in (d.get("items") or []) if it.get("verify")),
+                        doubtful_count=sum(1 for it in (d.get("items") or []) if it.get("status") == "doubtful"),
+                    )
+                    for d in gdocs
+                ],
+                title=g["title"],
+                category=g["category"],
+                pages=pages,
+                source_files=_source_summary_multi(case, gdocs),
                 form=form,
                 purpose=purpose,
-                purpose_edited=bool(custom_purpose),
-                note=note,
+                purpose_edited=bool(g["purpose"]),
+                note=g["note"],
                 excluded=excluded,
-                checked=checked,
+                checked=all_checked,
                 needs_review=bool(review_reasons),
                 review_reasons=review_reasons,
                 linked_facts=linked,
-                key_items_count=sum(1 for it in items if it.get("key")),
                 verify_count=verify_cnt,
                 doubtful_count=doubtful_cnt,
+            )
+        )
+
+    excluded_pool = []
+    for ex in excluded_spec:
+        d = docs_by_id.get(ex["doc_id"])
+        if not d:
+            continue
+        excluded_pool.append(
+            dict(
+                doc_id=d["id"],
+                title=d.get("title") or d["id"],
+                category=d.get("category") or "其他材料",
+                pages=int(d.get("pages") or len(d.get("refs") or []) or 1),
+                reason=ex.get("reason") or "未纳入对外目录",
             )
         )
 
@@ -234,12 +526,16 @@ def build_evidence_list(case):
         case_name=reading.name(case),
         case_version=int(case.get("version") or 1),
         has_case_facts=bool(cf.get("facts")),
+        is_custom_groups=is_custom,
+        total_raw_docs=len(docs_by_id),
         included_count=seq,
-        excluded_count=excluded_count,
-        pending_docs=pending_docs,
-        unverified_items=unverified_items,
+        included_docs_count=total_included_docs,
+        included_pages=total_included_pages,
+        excluded_count=len(excluded_pool) + sum(1 for r in rows if r["excluded"]),
+        pending_docs=pending_groups,
         forms=list(EVIDENCE_FORMS),
         rows=rows,
+        excluded_pool=excluded_pool,
     )
 
 
@@ -264,7 +560,6 @@ def build_internal_brief(case):
     gap_checks = case.get("gap_checks") if isinstance(case.get("gap_checks"), dict) else {}
     custom_gaps = case.get("custom_gaps") if isinstance(case.get("custom_gaps"), list) else []
 
-    # 1) 冲突与裁决（模式 A 优先，补充规则核查中的非重复条目）
     conflicts = []
     seen_topics = set()
     for t in dv["targets"]:
@@ -307,7 +602,6 @@ def build_internal_brief(case):
             )
         )
 
-    # 2) 仅有单方陈述的事实（无法单独作为已证实事实）
     stmt_only_facts = []
     for f in cf.get("facts") or []:
         if f.get("stmt_only"):
@@ -324,7 +618,6 @@ def build_internal_brief(case):
                 )
             )
 
-    # 3) 逐件原件待辨 / 待核实 / OCR 修订冲突
     doc_issues = []
     for d in case.get("docs") or []:
         did = d["id"]
@@ -357,7 +650,6 @@ def build_internal_brief(case):
                     )
                 )
 
-    # 4) 自动生成「发给委托人的补证核实清单」（可勾选、可加备注、可追加自定义问题）
     client_questions = []
     seen_q_keys = set()
 
@@ -425,7 +717,11 @@ def build_internal_brief(case):
                 custom=True,
             )
 
-    excluded_docs = [r for r in ev["rows"] if r["excluded"]]
+    excluded_docs = list(ev["excluded_pool"]) + [
+        dict(doc_id=r["gid"], title=r["title"], pages=r["pages"], reason=r["note"] or "整组移出对外目录")
+        for r in ev["rows"]
+        if r["excluded"]
+    ]
     conflicts_pending = sum(1 for x in conflicts if x["state"] != "active")
 
     return dict(
@@ -461,8 +757,9 @@ def deliverable_fingerprint(case, kind):
             case_name=m["case_name"],
             rows=[
                 dict(
+                    gid=r["gid"],
                     code=r["code"],
-                    doc_id=r["doc_id"],
+                    docs=r["docs"],
                     title=r["title"],
                     category=r["category"],
                     pages=r["pages"],
@@ -475,6 +772,7 @@ def deliverable_fingerprint(case, kind):
                 )
                 for r in m["rows"]
             ],
+            excluded_pool=[e["doc_id"] for e in m["excluded_pool"]],
         )
     elif kind == "internal":
         m = build_internal_brief(case)
@@ -517,26 +815,26 @@ def _new_a4_doc(title):
 
 
 def export_evidence_docx(case):
-    """导出拟对外《证据目录》A4 Word 文档（字节级可复现；严格隔离内部策略、冲突详情与已剔除材料）。"""
+    """导出拟对外《证据目录》A4 Word 文档（分组庭审格式，字节级可复现，严格隔离内部信息与剔除副本）。"""
     m = build_evidence_list(case)
     fp = deliverable_fingerprint(case, "evidence")
     included = [r for r in m["rows"] if not r["excluded"]]
     if not included:
-        raise ValueError("证据目录中暂无纳入材料，请先保留至少一份证据")
+        raise ValueError("证据目录中暂无纳入证据组，请先保留至少一组证据")
 
     doc = _new_a4_doc(f"{m['case_name']} · 证据目录")
     doc.add_heading("证 据 目 录", level=1)
     doc.add_paragraph(
-        f"案卷名称：{m['case_name']} ｜ 版本：v{m['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 共 {len(included)} 份证据"
+        f"案卷名称：{m['case_name']} ｜ 版本：v{m['case_version']} ｜ 内容指纹：{fp[:8]} ｜ 共 {len(included)} 组证据（合计 {m['included_pages']} 页）"
     )
     if m["pending_docs"] > 0:
         doc.add_paragraph(
-            f"【签核前提示】当前仍有 {m['pending_docs']} 份证据存在未完成核对或待辨项，请在正式提交前由承办律师对照原件最终确认并删除本提示行。"
+            f"【签核前提示】当前仍有 {m['pending_docs']} 组证据存在未完成核对或待辨项，请在正式提交前由承办律师对照原件最终确认并删除本提示行。"
         )
 
     tbl = doc.add_table(rows=1, cols=6)
     tbl.style = "Table Grid"
-    headers = ["编号", "证据名称", "来源及页数", "证据形态", "证明目的", "备注"]
+    headers = ["证据编号", "证据名称", "页数及来源", "证据形态", "证明目的", "备注"]
     for idx, h in enumerate(headers):
         tbl.rows[0].cells[idx].text = h
 
@@ -544,10 +842,10 @@ def export_evidence_docx(case):
         row = tbl.add_row().cells
         row[0].text = r["code"]
         row[1].text = r["title"]
-        row[2].text = f"共 {r['pages']} 页\n" + "；".join(r["source_files"][:3])
+        src_preview = "；".join(r["source_files"][:3]) + (f" 等 {len(r['source_files'])} 份原件" if len(r["source_files"]) > 3 else "")
+        row[2].text = f"共 {r['pages']} 页（含 {r['doc_count']} 件）\n{src_preview}"
         row[3].text = r["form"]
         row[4].text = r["purpose"]
-        # 对外备注严格只放律师手填备注或简洁“待核原件”提示，绝不泄漏内部冲突与策略
         remark_bits = []
         if r["note"]:
             remark_bits.append(r["note"])
@@ -558,7 +856,7 @@ def export_evidence_docx(case):
     doc.add_paragraph("")
     doc.add_paragraph("提交人：________________        日期：______年____月____日")
     doc.add_paragraph(
-        "（本目录由「理卷 · Folio」辅助整理，仅作律师起草与核对初稿；脱离工作台后不自动同步更新，请以承办律师最终签核版本为准。）"
+        "（本目录由「理卷 · Folio」按证据组辅助整理，仅作律师起草与核对初稿；脱离工作台后不自动同步更新，请以承办律师最终签核版本为准。）"
     )
 
     buf = io.BytesIO()
@@ -624,10 +922,10 @@ def export_internal_docx(case):
             )
 
     if m["excluded_docs"]:
-        doc.add_heading("五、未纳入对外证据目录的材料记录", level=2)
+        doc.add_heading("五、未纳入对外证据目录的材料记录（含疑似重复照片）", level=2)
         for ex in m["excluded_docs"]:
             doc.add_paragraph(
-                f"• {ex['doc_id']} · {ex['title']}（{ex['pages']} 页）" + (f" — 备注：{ex['note']}" if ex.get("note") else "")
+                f"• {ex['doc_id']} · {ex['title']}（{ex['pages']} 页）" + (f" — {ex['reason']}" if ex.get("reason") else "")
             )
 
     buf = io.BytesIO()
@@ -635,26 +933,129 @@ def export_internal_docx(case):
     return facts_export._normalize_docx_zip(buf.getvalue())
 
 
+def _materialize_groups(case):
+    groups, excluded, _ = _resolve_groups_state(case)
+    case["evidence_groups"] = groups
+    case["evidence_excluded"] = excluded
+    return groups, excluded
+
+
+def _re_gid(groups):
+    for i, g in enumerate(groups, 1):
+        g["gid"] = f"G{i:02d}"
+
+
 def apply_deliverable_op(case, body):
-    """处理律师对证据目录元数据与补证核实清单的编辑操作。"""
+    """处理律师对分组证据目录与补证核实清单的编辑操作。"""
     op = str((body or {}).get("op") or "").strip()
-    if op == "evidence_meta":
-        did = str(body.get("doc") or "").strip()
-        if not any(d["id"] == did for d in case.get("docs") or []):
-            raise ValueError("未找到指定材料")
-        meta = case.setdefault("evidence_meta", {})
-        cur = dict(meta.get(did) or {})
+
+    if op == "reset_groups":
+        case.pop("evidence_groups", None)
+        case.pop("evidence_excluded", None)
+        case.pop("evidence_meta", None)
+        return {"reset": True}
+
+    if op == "group_edit":
+        groups, _ = _materialize_groups(case)
+        gid = str(body.get("gid") or "").strip()
+        target = next((g for g in groups if g["gid"] == gid), None)
+        if not target:
+            raise ValueError("未找到指定证据组")
+        if "title" in body and str(body.get("title") or "").strip():
+            target["title"] = str(body["title"]).strip()[:120]
         if "form" in body:
             form = str(body.get("form") or "").strip()[:40]
-            cur["form"] = form if form in EVIDENCE_FORMS else (form or "待核")
+            target["form"] = form
         if "purpose" in body:
-            cur["purpose"] = str(body.get("purpose") or "").strip()[:1000]
+            target["purpose"] = str(body.get("purpose") or "").strip()[:1000]
         if "note" in body:
-            cur["note"] = str(body.get("note") or "").strip()[:300]
+            target["note"] = str(body.get("note") or "").strip()[:300]
         if "excluded" in body:
-            cur["excluded"] = bool(body.get("excluded"))
-        meta[did] = cur
-        return cur
+            target["excluded"] = bool(body.get("excluded"))
+        return target
+
+    if op == "group_move":
+        groups, _ = _materialize_groups(case)
+        gid = str(body.get("gid") or "").strip()
+        delta = -1 if body.get("dir") == "up" else 1
+        idx = next((i for i, g in enumerate(groups) if g["gid"] == gid), -1)
+        if idx < 0:
+            raise ValueError("未找到指定证据组")
+        nxt = idx + delta
+        if 0 <= nxt < len(groups):
+            groups[idx], groups[nxt] = groups[nxt], groups[idx]
+            _re_gid(groups)
+        return {"moved": gid}
+
+    if op == "group_merge":
+        groups, _ = _materialize_groups(case)
+        src_gid = str(body.get("src_gid") or "").strip()
+        dst_gid = str(body.get("dst_gid") or "").strip()
+        if src_gid == dst_gid:
+            raise ValueError("不能将证据组合并到自身")
+        src = next((g for g in groups if g["gid"] == src_gid), None)
+        dst = next((g for g in groups if g["gid"] == dst_gid), None)
+        if not src or not dst:
+            raise ValueError("未找到要合并的证据组")
+        for did in src["docs"]:
+            if did not in dst["docs"]:
+                dst["docs"].append(did)
+        groups.remove(src)
+        _re_gid(groups)
+        return dst
+
+    if op == "doc_move":
+        """将单份材料移入指定组、拆出独立成组(dst_gid='__new__')、或移出对外目录(dst_gid='__exclude__')。"""
+        groups, excluded = _materialize_groups(case)
+        did = str(body.get("doc") or "").strip()
+        dst_gid = str(body.get("dst_gid") or "").strip()
+        docs_by_id = {d["id"]: d for d in case.get("docs") or []}
+        if did not in docs_by_id:
+            raise ValueError("未找到指定材料")
+        # 先从原组或剔除池中移除
+        for g in list(groups):
+            if did in g["docs"]:
+                g["docs"].remove(did)
+                if not g["docs"]:
+                    groups.remove(g)
+        excluded[:] = [e for e in excluded if e["doc_id"] != did]
+
+        if dst_gid == "__exclude__":
+            excluded.append(dict(doc_id=did, reason=str(body.get("reason") or "律师移出对外目录")[:160]))
+        elif dst_gid == "__new__":
+            d = docs_by_id[did]
+            groups.append(
+                dict(
+                    gid=f"G{len(groups) + 1:02d}",
+                    title=d.get("title") or did,
+                    category=d.get("category") or "其他材料",
+                    docs=[did],
+                    form="",
+                    purpose="",
+                    note="",
+                    excluded=False,
+                )
+            )
+        else:
+            dst = next((g for g in groups if g["gid"] == dst_gid), None)
+            if not dst:
+                raise ValueError("目标证据组不存在")
+            dst["docs"].append(did)
+        _re_gid(groups)
+        return {"doc": did, "dst_gid": dst_gid}
+
+    # 兼容旧单件调用（映射到对应组或剔除池）
+    if op == "evidence_meta":
+        did = str(body.get("doc") or "").strip()
+        if body.get("excluded") is True:
+            return apply_deliverable_op(case, dict(op="doc_move", doc=did, dst_gid="__exclude__", reason=body.get("note") or "律师移出对外目录"))
+        if body.get("excluded") is False:
+            return apply_deliverable_op(case, dict(op="doc_move", doc=did, dst_gid="__new__"))
+        groups, _ = _materialize_groups(case)
+        target = next((g for g in groups if did in g["docs"]), None)
+        if not target:
+            raise ValueError("未找到指定材料所属证据组")
+        return apply_deliverable_op(case, {**body, "op": "group_edit", "gid": target["gid"]})
 
     if op == "gap_check":
         key = str(body.get("key") or "").strip()

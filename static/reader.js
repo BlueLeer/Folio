@@ -630,59 +630,114 @@ function renderDeliverablesModal() {
   let bodyHtml = ''
   if (delivTab === 'evidence') {
     const banner = renderExportBannerFor(est.evidence, '对外《证据目录》')
-    const statLine = `<p class="deliv-meta">共纳入 <b>${ev.included_count || 0}</b> 份${
-      ev.excluded_count ? ` · 已移出目录 ${ev.excluded_count} 份` : ''
-    } · 待核对 ${ev.pending_docs || 0} 份。<small>拟对外稿与内部冲突/策略严格物理隔离，不会把内部批注与未决分歧带入对外目录。</small></p>`
-    const rowsHtml = (ev.rows || [])
-      .map((r) => {
-        const isEditing = editingEvDoc === r.doc_id
+    const statLine = `<div class="bar deliv-meta"><span>原始 <b>${ev.total_raw_docs || 0}</b> 份材料 → 已归为 <b>${
+      ev.included_count || 0
+    }</b> 组证据（纳入 ${ev.included_docs_count || 0} 件 / ${ev.included_pages || 0} 页${
+      ev.excluded_count ? ` · 未入目录 ${ev.excluded_count} 件` : ''
+    } · 待核 ${ev.pending_docs || 0} 组）</span>${
+      ev.is_custom_groups ? btn('resetgroups', '恢复智能分组', 'text tiny') : ''
+    }</div><small class="deliv-hint">按中国诉讼庭审惯例以「证据组」编排；拟对外稿与内部冲突/策略严格物理隔离，未入目录与重复副本不会带入对外目录。</small>`
+    const allGroups = ev.rows || []
+    const rowsHtml = allGroups
+      .map((r, rIdx) => {
+        const isEditing = editingEvDoc === r.gid
         const factPills = (r.linked_facts || [])
+          .slice(0, 6)
           .map((lf) =>
             btn(
-              'seefact:' + reg({ doc: r.doc_id, item: lf.item, page: lf.page, regions: lf.regions, sids: lf.sids }),
+              'seefact:' + reg({ doc: lf.doc || r.doc_id, item: lf.item, page: lf.page, regions: lf.regions, sids: lf.sids }),
               esc(`${lf.id} · ${lf.title.slice(0, 14)}`) + icon('loc', 11),
               'anchor',
             ),
           )
           .join('')
+        const docChips = (r.doc_details || [])
+          .slice(0, 10)
+          .map((dd) =>
+            btn(
+              'jumpdoc:' + dd.doc_id,
+              esc(`${dd.doc_id} · ${dd.title.slice(0, 14)}`) + (dd.pages > 1 ? `(${dd.pages}页)` : ''),
+              'anchor doc-chip',
+            ),
+          )
+          .join('') +
+          ((r.doc_details || []).length > 10
+            ? `<span class="f-tag">…等共 ${r.doc_details.length} 件</span>`
+            : '')
         const statusBadge = r.excluded
-          ? '<span class="f-tag">已移出目录</span>'
+          ? '<span class="f-tag">整组未入目录</span>'
           : r.needs_review
             ? `<span class="f-tag warn" title="${esc((r.review_reasons || []).join('；'))}">待核：${esc((r.review_reasons || [])[0] || '待核对')}</span>`
             : '<span class="f-tag ok">已核对</span>'
+        const otherGroups = allGroups.filter((og) => og.gid !== r.gid)
+        const moveDocRows = (r.doc_details || [])
+          .map(
+            (dd) =>
+              `<div class="ev-member"><span>${esc(dd.doc_id)} · ${esc(dd.title)}（${dd.pages}页）</span><div class="line">${
+                r.doc_count > 1 ? btn('movedoc:' + dd.doc_id + ':__new__', '拆出单成一组', 'outline tiny') : ''
+              }${btn('movedoc:' + dd.doc_id + ':__exclude__', '移出目录', 'text tiny')}</div></div>`,
+          )
+          .join('')
+        const mergeCtrl = otherGroups.length
+          ? `<div class="line" style="margin-top:8px"><small>整组合并到：</small><select id="mergeDst" style="width:auto;margin:0;padding:4px 8px">${otherGroups
+              .map((og) => `<option value="${esc(og.gid)}">${esc(og.code)} · ${esc(og.title.slice(0, 18))}</option>`)
+              .join('')}</select>${btn('mergegrp:' + r.gid, '确认合并', 'outline tiny')}</div>`
+          : ''
         const editorHtml = isEditing
-          ? `<div class="ev-edit"><label>证据形态<select id="evForm">${(ev.forms || [])
+          ? `<div class="ev-edit"><label>证据组名称<input id="evTitle" value="${esc(r.title)}"></label><label>证据形态<select id="evForm">${(ev.forms || [])
               .map((f) => `<option ${f === r.form ? 'selected' : ''}>${esc(f)}</option>`)
               .join('')}</select></label><label>拟证明事项（保持客观克制表述）<textarea id="evPurpose" rows="3">${esc(
               r.purpose,
             )}</textarea></label><label>对外备注（选填，勿写内部策略）<input id="evNote" value="${esc(
               r.note || '',
             )}" placeholder="如：原件待庭审出示"></label><div class="line">${btn(
-              'saveev:' + r.doc_id,
+              'saveev:' + r.gid,
               '保存修订',
               'solid tiny',
-            )}${btn('cancelev', '取消', 'outline tiny')}</div></div>`
-          : `<div class="ev-body"><div><small>来源：</small>${esc((r.source_files || []).join('；'))} · ${r.pages} 页 ｜ <small>形态：</small><b>${esc(
+            )}${btn('cancelev', '取消', 'outline tiny')}</div><div class="ev-members"><small>组内材料调配（共 ${
+              r.doc_count
+            } 件）：</small>${moveDocRows}${mergeCtrl}</div></div>`
+          : `<div class="ev-body"><div><small>页数与形态：</small>共 <b>${r.pages}</b> 页（含 ${r.doc_count} 件） ｜ <b>${esc(
               r.form,
             )}</b></div><div class="ev-purpose"><small>证明目的：</small>${esc(r.purpose)}${
               r.purpose_edited ? ' <em class="manual">律师修订</em>' : ''
-            }</div>${r.note ? `<div class="ev-note"><small>对外备注：</small>${esc(r.note)}</div>` : ''}${
-              factPills ? `<div class="tl-pills" style="margin-top:6px">${factPills}</div>` : ''
+            }</div>${r.note ? `<div class="ev-note"><small>对外备注：</small>${esc(r.note)}</div>` : ''}<div class="tl-pills" style="margin-top:5px">${docChips}</div>${
+              factPills ? `<div class="tl-pills" style="margin-top:4px"><small>关联事实：</small>${factPills}</div>` : ''
             }</div>`
         return `<section class="finding ev-card ${r.excluded ? 'is-excluded' : ''}"><div class="f-top"><h3><span class="ev-code">${esc(
           r.code,
         )}</span> ${esc(r.title)}</h3><div class="f-badges"><span class="f-tag">${esc(r.category)}</span>${statusBadge}</div></div>${editorHtml}<div class="ev-ops">${btn(
-          'jumpdoc:' + r.doc_id,
-          '查看原图',
+          'editev:' + r.gid,
+          isEditing ? '收起编辑' : '编辑 / 调组',
+          'outline tiny',
+        )}${btn('movegrp:' + r.gid + ':up', '上移', 'text tiny', rIdx === 0)}${btn(
+          'movegrp:' + r.gid + ':down',
+          '下移',
           'text tiny',
-        )}${btn('editev:' + r.doc_id, isEditing ? '收起编辑' : '编辑证明目的/形态', 'outline tiny')}${btn(
-          'toggleev:' + r.doc_id + ':' + (r.excluded ? '0' : '1'),
-          r.excluded ? '恢复入目录' : '移出对外目录',
+          rIdx === allGroups.length - 1,
+        )}${btn(
+          'toggleev:' + r.gid + ':' + (r.excluded ? '0' : '1'),
+          r.excluded ? '恢复整组入目录' : '整组移出目录',
           'text tiny',
         )}</div></section>`
       })
       .join('')
-    bodyHtml = banner + statLine + (rowsHtml || '<p>当前案卷暂无证据材料。</p>')
+    const pool = ev.excluded_pool || []
+    const poolHtml = pool.length
+      ? `<div class="f-thread"><h4>未纳入对外目录的材料（${pool.length} 件 · 含系统检出的疑似重复照片）</h4>${pool
+          .map(
+            (ex) =>
+              `<div class="ev-pool-row"><div><strong>${esc(ex.doc_id)} · ${esc(ex.title)}</strong>（${ex.pages} 页）<br><small>${esc(
+                ex.reason,
+              )}</small></div><div class="line">${btn('jumpdoc:' + ex.doc_id, '查看原图', 'text tiny')}${btn(
+                'movedoc:' + ex.doc_id + ':__new__',
+                '恢复入目录',
+                'outline tiny',
+              )}</div></div>`,
+          )
+          .join('')}</div>`
+      : ''
+    bodyHtml = banner + statLine + (rowsHtml || '<p>当前案卷暂无证据组。</p>') + poolHtml
   } else if (delivTab === 'internal') {
     const banner =
       `<div class="exp-banner stale"><strong>【内部工作底稿 · 严禁直接对外提交】</strong>本页汇集跨材料分歧、单方陈述警示、原件待辨项与委托人补证清单，与对外《证据目录》物理分离。</div>` +
@@ -1147,10 +1202,11 @@ Object.assign(actions, {
     editingEvDoc = ''
     actions.deliverables()
   },
-  saveev: async (did) => {
+  saveev: async (gid) => {
     const payload = {
-      op: 'evidence_meta',
-      doc: did,
+      op: 'group_edit',
+      gid,
+      title: $('#evTitle')?.value || '',
       form: $('#evForm')?.value || '',
       purpose: $('#evPurpose')?.value || '',
       note: $('#evNote')?.value || '',
@@ -1160,14 +1216,46 @@ Object.assign(actions, {
     editingEvDoc = ''
     draw(true)
     actions.deliverables()
-    toast('已保存证据目录修订（重新整理时自动保留）')
+    toast('已保存证据组修订（重新整理时自动保留）')
   },
-  toggleev: async (did, flag) => {
-    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'evidence_meta', doc: did, excluded: flag === '1' }))
+  toggleev: async (gid, flag) => {
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_edit', gid, excluded: flag === '1' }))
     d = byId(d.id) || c.docs[0]
     draw(true)
     actions.deliverables()
-    toast(flag === '1' ? '已移出对外证据目录（原件完整保留，内部底稿可见）' : '已恢复纳入对外证据目录')
+    toast(flag === '1' ? '已整组移出对外证据目录（原件完整保留）' : '已恢复纳入对外证据目录')
+  },
+  movegrp: async (gid, dir) => {
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_move', gid, dir }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+  },
+  mergegrp: async (src_gid) => {
+    const dst_gid = $('#mergeDst')?.value
+    if (!dst_gid) return
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'group_merge', src_gid, dst_gid }))
+    d = byId(d.id) || c.docs[0]
+    editingEvDoc = ''
+    draw(true)
+    actions.deliverables()
+    toast('已合并证据组')
+  },
+  movedoc: async (did, dst_gid) => {
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'doc_move', doc: did, dst_gid }))
+    d = byId(d.id) || c.docs[0]
+    draw(true)
+    actions.deliverables()
+    toast(dst_gid === '__exclude__' ? '已移出对外目录' : dst_gid === '__new__' ? '已拆出独立成组' : '已调整所属证据组')
+  },
+  resetgroups: async () => {
+    if (!confirm('恢复为系统自动智能分组？你手动调整的组名、顺序和证明目的将被重置。')) return
+    c = await api(c.id + '/deliverables', JSON.stringify({ op: 'reset_groups' }))
+    d = byId(d.id) || c.docs[0]
+    editingEvDoc = ''
+    draw(true)
+    actions.deliverables()
+    toast('已恢复系统智能分组')
   },
   togglegap: async (encKey, flag) => {
     const key = decodeURIComponent(encKey)
