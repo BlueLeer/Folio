@@ -188,6 +188,42 @@ async function addFiles(list) {
 }
 const trackedJobs = new Map()
 let jobPollTimer = null
+const DISMISSED_JOBS_KEY = 'folio_dismissed_jobs'
+
+function dismissedJobs() {
+  try {
+    return new Set(JSON.parse(sessionStorage.getItem(DISMISSED_JOBS_KEY) || '[]'))
+  } catch {
+    return new Set()
+  }
+}
+
+function markJobDismissed(jid) {
+  try {
+    const s = dismissedJobs()
+    s.add(jid)
+    sessionStorage.setItem(DISMISSED_JOBS_KEY, JSON.stringify([...s].slice(-50)))
+  } catch {}
+}
+
+async function restoreJobs() {
+  try {
+    const list = await api('jobs')
+    if (!Array.isArray(list)) return
+    const hidden = dismissedJobs()
+    let hasActive = false
+    for (const j of list) {
+      if (j.status === 'queued' || j.status === 'running') {
+        trackedJobs.set(j.id, { ...j, _opts: trackedJobs.get(j.id)?._opts || {} })
+        hasActive = true
+      } else if (!hidden.has(j.id)) {
+        trackedJobs.set(j.id, { ...j, _opts: trackedJobs.get(j.id)?._opts || {} })
+      }
+    }
+    renderJobDock()
+    if (hasActive && !jobPollTimer) jobPollTimer = setInterval(pollJobs, 1200)
+  } catch {}
+}
 
 function ensureJobDock() {
   let el = $('#job-dock')
@@ -254,6 +290,7 @@ async function pollJobs() {
           const onCreate = !/^[\da-f]{32}$/.test(location.hash.slice(1).split('/')[0])
           if (onCreate || (c && c.id === res.cid)) {
             trackedJobs.delete(prev.id)
+            markJobDismissed(prev.id)
             if (res.route) location.hash = res.cid + '/' + res.route
             else if (location.hash === '#' + res.cid) route()
             else location.hash = res.cid
@@ -917,6 +954,7 @@ Object.assign(actions, {
     if (!j?.result?.cid) return
     const res = j.result
     trackedJobs.delete(jid)
+    markJobDismissed(jid)
     renderJobDock()
     if (res.route) location.hash = res.cid + '/' + res.route
     else if (location.hash === '#' + res.cid) route()
@@ -926,6 +964,7 @@ Object.assign(actions, {
   },
   dismissjob: (jid) => {
     trackedJobs.delete(jid)
+    markJobDismissed(jid)
     renderJobDock()
   },
   facts: () => {
@@ -1696,6 +1735,7 @@ window.onbeforeunload = (e) => {
     e.returnValue = true
   }
 }
+restoreJobs()
 route().catch((e) => {
   toast(e.message)
   location.hash = 'cases'

@@ -214,11 +214,15 @@ def _reset_doc_for_reorg(c, d):
     d["category"] = reading.group(d["title"] + d.get("kind", ""))
 
 
-def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run=False):
+def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run=False, progress_cb=None):
     """用最新识别与整理管线对指定案卷执行全量重新整理，生成独立副本与改前后对比。
 
     绝不修改原案目录 root/cid。
     """
+    def _rep(pct, stage):
+        if progress_cb:
+            progress_cb(pct, stage)
+
     root = Path(root)
     src_path = root / cid / "case.json"
     if not re.fullmatch(r"[0-9a-f]{32}", cid) or not src_path.exists():
@@ -252,6 +256,7 @@ def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run
     with tempfile.TemporaryDirectory(dir=root if not dry_run else None) as tmp:
         stage = Path(tmp) / new_id
         stage.mkdir()
+        _rep(12, f"正在准备隔离副本（共 {len(c['docs'])} 份材料）…")
         for s in c.get("sources", []):
             sid = s["id"]
             if not re.fullmatch(r"(?:E[0-9]+|F[0-9a-f]{32})", sid):
@@ -267,11 +272,13 @@ def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run
             _reset_doc_for_reorg(c, d)
 
         # 1) 全量重新检测版面并刷新结构化事实（微信/短信/银行/考勤/证照等）
+        _rep(28, "正在重新识别版面与结构化提取…")
         t_ev = time.monotonic()
         evidence.prepare(c, c["docs"], stage)
         ev_sec = round(time.monotonic() - t_ev, 2)
 
         # 2) 非版面通用文书（合同/通知/证书等）用最新段落聚合重建候选事实 + 多页逐页分型与表格备注
+        _rep(48, "正在执行通用段落聚合与多页分型…")
         t_cand = time.monotonic()
         for d in c["docs"]:
             if not d.get("profile"):
@@ -283,11 +290,13 @@ def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run
         cand_sec = round(time.monotonic() - t_cand, 2)
 
         # 3) 全量智能/规则选重点与命名分类（chat 类材料跳过单图重复推理，改由会话梳理反标）
+        _rep(64, "正在本地 AI 选重点…" if effective_ai else "正在按规则选重点…")
         t_rank = time.monotonic()
         reading.rank(c, c["docs"], ai=effective_ai, model_dir=model_dir)
         rank_sec = round(time.monotonic() - t_rank, 2)
 
         # 4) Stage-1 确定性结构化待核线索（0 秒开销、零幻觉级联） + Stage-2 全量会话级聊天梳理 + 安全反标单图重点
+        _rep(80, "正在梳理聊天会话与跨材料核查线索…")
         t_chat = time.monotonic()
         cues = cross_audit.build_structured_cues(c, use_ai=False)
         if any(d.get("profile") == "chat" for d in c["docs"]):
@@ -296,6 +305,7 @@ def reorganize_case(root, cid, *, use_ai=True, model_dir=None, label="", dry_run
         chat_sec = round(time.monotonic() - t_chat, 2)
 
         # 5) 若原案已有模式 A 全案事实表，按最新 spans/items 重绑坐标并保留既有律师裁决与审计流水
+        _rep(92, "正在继承律师裁决并生成改前对比…")
         if isinstance(c.get("case_facts"), dict) and c["case_facts"].get("facts"):
             case_facts.rebind_case_facts(c)
 

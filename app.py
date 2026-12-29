@@ -470,8 +470,10 @@ def reorganize_endpoint(cid):
         title = f"重新整理「{reading.name(c)[:18]}」" + ("（含本地 AI）" if use_ai else "（规则模式）")
 
         def _work(report):
-            report(10, "正在创建隔离副本并复用原件…")
-            new_case, _ = reorganize.reorganize_case(root_snapshot, cid, use_ai=use_ai, label=label)
+            report(5, "正在加载原案…")
+            new_case, _ = reorganize.reorganize_case(
+                root_snapshot, cid, use_ai=use_ai, label=label, progress_cb=report
+            )
             report(98, "正在保存改前后对比…")
             return dict(cid=new_case["id"], route="diff", display_name=reading.name(new_case))
 
