@@ -195,7 +195,8 @@ def _can_join_same_row(row_spans, nxt, med_h):
     # 稍宽间隙（0.032 < gap <= 0.062）：仅限被印章/空格隔开的日期序列或短表单标签+高置信值
     if DATE_FRAG.fullmatch(pc) or DATE_FRAG.fullmatch(nc) or re.search(r"[年月日]$", pc):
         return len(pc) <= 8 and len(nc) <= 8
-    if (SHORT_LABEL.fullmatch(pc) or pc.endswith(("：", ":"))) and len(pc) <= 8 and nxt.get("score", 1.0) >= 0.45:
+    nxt_score = 1.0 if nxt.get("score") is None else float(nxt.get("score"))
+    if (SHORT_LABEL.fullmatch(pc) or pc.endswith(("：", ":"))) and len(pc) <= 8 and nxt_score >= 0.45:
         return True
     return False
 
@@ -225,7 +226,7 @@ def _merge_same_row_spans(ordered, med_h):
                 page=grp[0].get("page", 0),
                 box=[x0, y0, max(0.001, x1 - x0), max(0.001, y1 - y0)],
                 text=_join_same_row_texts([x["text"] for x in grp]),
-                score=max(x.get("score", 1.0) for x in grp),
+                score=max((1.0 if x.get("score") is None else float(x.get("score"))) for x in grp),
                 _sids=[x["id"] for x in grp],
                 _regions=boxes,
             )

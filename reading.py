@@ -61,7 +61,8 @@ def _is_watermark_noise_span(s):
         return True
     if SCANNER_SPAN_NOISE.fullmatch(c):
         return True
-    score = s.get("score", 1.0)
+    raw_score = s.get("score")
+    score = 1.0 if raw_score is None else float(raw_score)
     if score <= 0.35 and len(c) <= 4 and not LOW_CONF_KEEP_HINT.search(c):
         return True
     return False

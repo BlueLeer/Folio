@@ -187,6 +187,7 @@ def test_same_row_kv_join_and_watermark_noise_suppression():
         dict(id="S13", page=0, box=[0.72, 0.72, 0.012, 0.016], text="爸", score=0.3),
         dict(id="S14", page=0, box=[0.60, 0.67, 0.07, 0.026], text="发证机关：", score=0.5),
         dict(id="S15", page=0, box=[0.15, 0.67, 0.15, 0.025], text="证书编号：99887766", score=0.5),
+        dict(id="S16", page=0, box=[0.15, 0.85, 0.35, 0.025], text="备注说明：旧版无分数字段兼容行", score=None),
     ]
     d = dict(
         id="E01",
