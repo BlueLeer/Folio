@@ -23,6 +23,8 @@ CLAUSE_START = re.compile(
 SENT_END = ("。", "！", "？", "!", "?")
 OPEN_END = ("，", "、", "；", "：", ",", ";", ":")
 KV_LINE = re.compile(r"^[^：:，,。]{1,12}[：:]\s*\S+")
+SHORT_LABEL = re.compile(r"^[\u4e00-\u9fff]{2,8}$")
+DATE_FRAG = re.compile(r"^(?:[〇零0O一二三四五六七八九十百千\d]{1,4}|[年月日号]|[一二三四五六七八九十\d]+[年月日号])$")
 DIALOG_HEAD = re.compile(
     r"^(?:(?:19|20)\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s+\d{1,2}[:：]\d{2}|"
     r"(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日|昨天|今天|星期[一二三四五六日天]|周[一二三四五六日天])?\s*(?:上午|下午|凌晨|晚上)?\s*\d{1,2}:\d{2}$)"
@@ -133,6 +135,104 @@ def _can_merge(prev_group, nxt, body_left, body_right, med_h):
     return True
 
 
+def _join_same_row_texts(parts):
+    """拼接同一视觉行的碎片：左短标签 + 右值自动补中文冒号，日期/正文碎片自然衔接。"""
+    out = ""
+    for idx, p in enumerate(parts):
+        t = (p or "").strip()
+        if not t:
+            continue
+        if not out:
+            out = t
+            continue
+        oc = _compact(out)
+        tc = _compact(t)
+        # 左侧是 2-8 字纯中文表单标签（非日期碎片、非句尾）且右侧紧接值时，补全冒号形成标准键值对
+        if idx == 1 and SHORT_LABEL.fullmatch(oc) and not DATE_FRAG.fullmatch(oc) and not re.match(r"^[：:]", tc):
+            if not (DATE_FRAG.fullmatch(tc) and len(tc) <= 1):
+                out = oc + "：" + t
+                continue
+        if re.search(r"[A-Za-z0-9]$", out) and re.match(r"^[A-Za-z0-9]", t):
+            out += " " + t
+        else:
+            out += t
+    return out
+
+
+def _can_join_same_row(row_spans, nxt, med_h):
+    """判断 nxt 是否与当前视觉行处于同一水平基线（用于还原左右键值对与被印章/底纹打断的同行文字）。"""
+    prev = row_spans[-1]
+    pb, nb = prev.get("box"), nxt.get("box")
+    if not pb or not nb:
+        return False
+    px0, py0, pw, ph = pb
+    nx0, ny0, nw, nh = nb
+    if pw <= 0 or ph <= 0 or nw <= 0 or nh <= 0:
+        return False
+    # 同行垂直中心对齐且字号相近
+    pcy = py0 + ph / 2
+    ncy = ny0 + nh / 2
+    if abs(pcy - ncy) > max(min(ph, nh) * 0.55, 0.010):
+        return False
+    if max(ph, nh) / min(ph, nh) > 1.65:
+        return False
+    px1 = px0 + pw
+    gap = nx0 - px1
+    if gap < -0.015 or gap > 0.062:
+        return False
+    pc = _compact(prev.get("text"))
+    nc = _compact(nxt.get("text"))
+    if not pc or not nc or pc.endswith(SENT_END):
+        return False
+    if PAGE_NO.fullmatch(pc) or PAGE_NO.fullmatch(nc):
+        return False
+    # 紧密水平相邻（gap <= 0.032）：直接合并（如 名称 + 公司名、本证有效期至 + 2024-12-28）
+    if gap <= 0.032:
+        # 避免把两段长正文左右栏硬拼
+        if len(pc) > 16 and len(nc) > 16:
+            return False
+        return True
+    # 稍宽间隙（0.032 < gap <= 0.062）：仅限被印章/空格隔开的日期序列或短表单标签+高置信值
+    if DATE_FRAG.fullmatch(pc) or DATE_FRAG.fullmatch(nc) or re.search(r"[年月日]$", pc):
+        return len(pc) <= 8 and len(nc) <= 8
+    if (SHORT_LABEL.fullmatch(pc) or pc.endswith(("：", ":"))) and len(pc) <= 8 and nxt.get("score", 1.0) >= 0.45:
+        return True
+    return False
+
+
+def _merge_same_row_spans(ordered, med_h):
+    """将同一水平行上的碎 span 预聚合为逻辑视觉行，同时完整保留所有底层 sids 与 regions。"""
+    visual_rows = []
+    for s in ordered:
+        if visual_rows and _can_join_same_row(visual_rows[-1], s, med_h):
+            visual_rows[-1].append(s)
+        else:
+            visual_rows.append([s])
+
+    merged = []
+    for grp in visual_rows:
+        if len(grp) == 1:
+            merged.append(grp[0])
+            continue
+        boxes = [x["box"] for x in grp if x.get("box")]
+        x0 = min(b[0] for b in boxes)
+        y0 = min(b[1] for b in boxes)
+        x1 = max(b[0] + b[2] for b in boxes)
+        y1 = max(b[1] + b[3] for b in boxes)
+        merged.append(
+            dict(
+                id=grp[0]["id"],
+                page=grp[0].get("page", 0),
+                box=[x0, y0, max(0.001, x1 - x0), max(0.001, y1 - y0)],
+                text=_join_same_row_texts([x["text"] for x in grp]),
+                score=max(x.get("score", 1.0) for x in grp),
+                _sids=[x["id"] for x in grp],
+                _regions=boxes,
+            )
+        )
+    return merged
+
+
 def group_blocks(spans, page=None):
     """将同一页的 OCR 文字行聚合成自然段/标题/短行块。
 
@@ -158,8 +258,12 @@ def group_blocks(spans, page=None):
         return (round((b[1] + b[3] / 2) / max(med_h * 0.5, 0.008)), b[0])
 
     ordered = sorted(rows, key=sort_key)
+    # 1) 先做视觉同行拼接（合并左标签+右值与同行断开的日期/短语）
+    row_units = _merge_same_row_spans(ordered, med_h)
+
+    # 2) 再做竖向自然段拼接
     groups = []
-    for s in ordered:
+    for s in row_units:
         if groups and _can_merge(groups[-1], s, body_left, body_right, med_h):
             groups[-1].append(s)
         else:
@@ -167,13 +271,21 @@ def group_blocks(spans, page=None):
 
     blocks = []
     for grp in groups:
-        sids = [s["id"] for s in grp]
-        regs = [s["box"] for s in grp if s.get("box")]
+        sids = []
+        regs = []
+        for item in grp:
+            if item.get("_sids"):
+                sids.extend(item["_sids"])
+                regs.extend(item.get("_regions") or [])
+            else:
+                sids.append(item["id"])
+                if item.get("box"):
+                    regs.append(item["box"])
         text = _join_texts([s["text"] for s in grp])
         pg = grp[0].get("page", 0)
         kind = (
             "heading"
-            if len(grp) == 1 and _is_short_heading(grp[0], med_h)
+            if len(grp) == 1 and not grp[0].get("_sids") and _is_short_heading(grp[0], med_h)
             else "paragraph"
             if len(grp) > 1
             else "line"

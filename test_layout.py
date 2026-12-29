@@ -166,8 +166,60 @@ def test_date_filename_preserved():
     assert d2["title"] == "买卖合同"
 
 
+def test_same_row_kv_join_and_watermark_noise_suppression():
+    """验证通用视觉同行拼接（左右键值、同行日期）、两栏防误拼、以及印章底纹与英文装饰行降噪（不删原文）。"""
+    spans = [
+        dict(id="S01", page=0, box=[0.13, 0.21, 0.28, 0.035], text="合成资质认证文件", score=1.0),
+        dict(id="S02", page=0, box=[0.10, 0.44, 0.34, 0.025], text="QUALIFICATION CERTIFICATE", score=0.5),
+        dict(id="S03", page=0, box=[0.10, 0.49, 0.34, 0.020], text="FOR SAMPLE DEVELOPMENT ENTERPRISE", score=0.5),
+        # 右栏左右键值（与左栏间隔 > 0.10，绝不能跨栏拼在一起）
+        dict(id="S04", page=0, box=[0.52, 0.19, 0.09, 0.025], text="名称", score=0.3),
+        dict(id="S05", page=0, box=[0.61, 0.185, 0.21, 0.025], text="合成实业有限公司", score=1.0),
+        dict(id="S06", page=0, box=[0.51, 0.78, 0.10, 0.028], text="本证有效期至", score=1.0),
+        dict(id="S07", page=0, box=[0.62, 0.785, 0.08, 0.022], text="2026-12-31", score=1.0),
+        # 同行被印章隔开的 4 段日期碎片
+        dict(id="S08", page=0, box=[0.63, 0.74, 0.05, 0.021], text="二0二四", score=0.3),
+        dict(id="S09", page=0, box=[0.70, 0.739, 0.017, 0.025], text="年", score=1.0),
+        dict(id="S10", page=0, box=[0.73, 0.742, 0.014, 0.019], text="四", score=0.5),
+        dict(id="S11", page=0, box=[0.80, 0.741, 0.06, 0.024], text="二十三日", score=0.5),
+        # 低置信压章/底纹碎噪与孤立空标签
+        dict(id="S12", page=0, box=[0.72, 0.33, 0.04, 0.025], text="资素", score=0.3),
+        dict(id="S13", page=0, box=[0.72, 0.72, 0.012, 0.016], text="爸", score=0.3),
+        dict(id="S14", page=0, box=[0.60, 0.67, 0.07, 0.026], text="发证机关：", score=0.5),
+        dict(id="S15", page=0, box=[0.15, 0.67, 0.15, 0.025], text="证书编号：99887766", score=0.5),
+    ]
+    d = dict(
+        id="E01",
+        title="合成资质证书",
+        pages=1,
+        spans=spans,
+        text=["\n".join(s["text"] for s in spans)],
+        items=[],
+    )
+    c = dict(docs=[d], records=[], confirmations=[], brief="")
+    items = reading.candidates(c, d)
+    texts = [it["text"] for it in items]
+
+    # 1) 左右键值合并成单条且保留 2 个原图区域
+    name_it = next((it for it in items if "合成实业有限公司" in it["text"]), None)
+    assert name_it and name_it["title"] == "名称" and len(name_it["regions"]) == 2
+    assert "合成资质认证文件" not in name_it["text"], "左右两栏间隙过大不得误拼"
+    exp_it = next((it for it in items if "2026-12-31" in it["text"]), None)
+    assert exp_it and exp_it["text"] == "本证有效期至：2026-12-31。" and len(exp_it["regions"]) == 2
+
+    # 2) 同行 4 段日期碎片合成 1 条且保留 4 个区域
+    date_it = next((it for it in items if "二0二四年四二十三日" in it["text"]), None)
+    assert date_it and len(date_it["regions"]) == 4
+
+    # 3) 英文装饰行、底纹/压章碎噪与孤立空标签均不进入待核事实（但原文 spans 完整保留）
+    assert not any("QUALIFICATION" in t or "ENTERPRISE" in t for t in texts)
+    assert not any(t in ("资素", "爸", "发证机关：") for t in texts)
+    assert len(d["spans"]) == len(spans), "原始 OCR spans 不得被删除"
+
+
 if __name__ == "__main__":
     test_paragraph_grouping_and_multi_sid_ocr()
     test_certificate_pdf_not_chat_and_chat_am_pm_time()
     test_date_filename_preserved()
-    print("PASS 第1步回归测试全通过（通用段落聚合、多行OCR联动、正向聊天判定、上午/下午时间解析、日期文件名保护）")
+    test_same_row_kv_join_and_watermark_noise_suppression()
+    print("PASS 第1步回归测试全通过（通用段落聚合、同行键值拼接与底纹降噪、多行OCR联动、正向聊天判定、上午/下午时间解析、日期文件名保护）")

@@ -46,6 +46,25 @@ BLANK_TEMPLATE = re.compile(
 SCANNER_SPAN_NOISE = re.compile(
     r"^(?:扫描全能王\s*创建|\$0\d{4,}|\d{8,}%|[A-Za-z_—\-.,。，、:;：；/\\])$"
 )
+LOW_CONF_KEEP_HINT = re.compile(
+    r"\d{2,}|二[0〇零O]二|二零|[¥￥元万]|[年月日]|"
+    r"名称|住所|地址|日期|金额|甲方|乙方|签字|盖章|编号|类型|等级|有效期|发证|代表|机构|单位|姓名|电话"
+)
+UPPER_EN_DECOR = re.compile(r"^[A-Z][A-Z\s',.&\-/]{6,}$")
+ORPHAN_LABEL = re.compile(r"^[\u4e00-\u9fff]{2,8}[：:]?$")
+
+
+def _is_watermark_noise_span(s):
+    """识别压章/底纹产生的低置信短碎噪（仅影响事实候选准入，原文 100% 保留在 spans 中）。"""
+    c = compact(s.get("text"))
+    if not c:
+        return True
+    if SCANNER_SPAN_NOISE.fullmatch(c):
+        return True
+    score = s.get("score", 1.0)
+    if score <= 0.35 and len(c) <= 4 and not LOW_CONF_KEEP_HINT.search(c):
+        return True
+    return False
 
 
 def stamp():
@@ -330,6 +349,7 @@ def candidates(c, d):
     all_blocks = []
     for pg in range(d.get("pages", 1)):
         page_spans = [s for s in spans if s.get("page") == pg]
+        zh_chars_on_page = sum(len(re.findall(r"[\u4e00-\u9fff]", s.get("text") or "")) for s in page_spans)
         # 逐页处理：已映射到旧版结构化字段的行保持独立，其余按通用排版聚合成自然段块
         unmapped_run = []
 
@@ -353,6 +373,9 @@ def candidates(c, d):
                     or PAGE.fullmatch(key)
                     or SKIP.match(key)
                     or key == compact(d["title"])
+                    or (zh_chars_on_page >= 15 and UPPER_EN_DECOR.fullmatch(line))
+                    or (ORPHAN_LABEL.fullmatch(key) and key.endswith(("：", ":")))
+                    or (len(key) <= 2 and not re.search(r"\d", key))
                 ):
                     continue
                 seen.add(key)
@@ -361,6 +384,8 @@ def candidates(c, d):
                     label, value = m.groups()
                     if label.endswith(("约定", "条款", "备注", "用途", "说明")):
                         text = value
+                    elif label.endswith(("至", "于")):
+                        text = label + "：" + value
                     else:
                         text = label + "为" + value
                     text = text.rstrip("。") + "。"
@@ -394,8 +419,8 @@ def candidates(c, d):
                 flush_run()
                 result.extend(mapped[s["id"]])
                 seen.add(compact(s["text"]))
-            elif SCANNER_SPAN_NOISE.fullmatch(compact(s["text"])):
-                # 扫描水印/条码噪声不参与自然段拼接，防止把正文段落从中腰斩（原始 span 仍保留）
+            elif _is_watermark_noise_span(s):
+                # 扫描条码与低置信印章/底纹碎噪不参与段落拼接与事实候选（原始 span 100% 保留在识别全文）
                 continue
             else:
                 unmapped_run.append(s)
@@ -414,8 +439,13 @@ def priority(item, brief):
         score -= 10
     elif re.search(r"_{2,}|自年月|至年月", body_c) and not re.search(r"\d{2,}", body_c):
         score -= 5
+    if UPPER_EN_DECOR.fullmatch(body.strip()):
+        score -= 8
+    if re.search(r"中华人民共和国.*(?:制|印制)$", body_c):
+        score -= 3
     for pattern, weight in [
         ("订单编号|合同编号|备注|单价", -2),
+        ("证书编号|统一社会信用代码|法定代表人|名称|住所|有效期", 3),
         ("日期|标的|货品|项目|用途|交货", 3),
         ("买方|卖方|收款人|付款人|发货人|收货人|销售方|购买方|退货方|接收方", 4),
         ("支付|付款约定|付款期限|违约|签收|状态", 6),
