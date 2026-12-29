@@ -1078,7 +1078,7 @@ Object.assign(actions, {
 function draw(keep = false) {
   clearSelection()
   const right = keep ? $('.body')?.scrollTop : 0,
-    dir = keep ? $('.directory')?.scrollTop : 0
+    dir = $('.directory')?.scrollTop ?? 0
   const coords = keep ? [$('.paper')?.scrollLeft, $('.paper')?.scrollTop] : null
   $('#top').innerHTML =
     brand +
@@ -1087,9 +1087,19 @@ function draw(keep = false) {
   app.innerHTML = `<div class="desk">${side()}<section class="viewer">${toolbar()}<div class="paper"></div></section>
  <section class="inspector"><nav>${['提取事实', '识别全文', '笔记'].map((s, i) => btn('tab:' + i, s + (i === 2 && d.marks.length ? `<sup>${d.marks.length}</sup>` : ''), tab === i ? 'selected' : '')).join('')}</nav>
  ${[facts, ocr, notes][tab]()}</section></div>`
-  $('.directory').scrollTop = dir
+  const dirEl = $('.directory')
+  if (dirEl) {
+    dirEl.scrollTop = dir
+    if (!keep) {
+      const act = $('.file.active')
+      if (act) {
+        const dr = dirEl.getBoundingClientRect(),
+          ar = act.getBoundingClientRect()
+        if (ar.top < dr.top || ar.bottom > dr.bottom) act.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      }
+    }
+  }
   $('.body').scrollTop = right
-  if (!keep) $('.file.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   showPage(coords)
 }
 const pos = (b) => `left:${b[0] * 100}%;top:${b[1] * 100}%;width:${b[2] * 100}%;height:${b[3] * 100}%`
