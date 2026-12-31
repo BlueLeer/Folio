@@ -10,8 +10,11 @@ __pycache__/
 .ruff_cache/
 .pytest_cache/
 
-# 本机编译产物、日志、临时文件与导出的真实数据
+# 本机编译产物、桌面打包产物、日志、临时文件与导出的真实数据
 vision
+dist/
+*.dmg
+*.iconset/
 *.log
 *.tmp
 *.bak

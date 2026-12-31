@@ -1,0 +1,265 @@
+/* ==========================================================================
+   理卷 · Folio 设计令牌（Quicksilver Alabaster + Obsidian + Acid Lime）
+   严格遵循 DESIGN.md 四层色彩职责分离与 WCAG AA 对比度规范
+   ========================================================================== */
+:root {
+  /* 1. 品牌与表面层（Surface & Ink） */
+  --bg-white: #ffffff;
+  --bg-alabaster: #efeff2;
+  --bg-alabaster-deep: #e8e9ee;
+  --pill-light: #e4e5e9;
+  --bg-obsidian: #08080a;
+  --bg-obsidian-hover: #1d1e24;
+  --bg-pitch: #040406;
+  --bg-obsidian-soft: #14151a;
+
+  --ink: #0b0b0e;
+  --ink-primary: #0b0b0e;
+  --sub: #4e5058;
+  --ink-secondary: #4e5058;
+  --ink-muted: #60626b;
+  --ink-on-dark: #ffffff;
+  --ink-on-dark-muted: #a3a5ae;
+
+  --line: #e2e4eb;
+  --line-strong: #c4c7d2;
+  --line-dark: rgba(255, 255, 255, 0.12);
+
+  /* 语义别名（保持下游模块无缝复用） */
+  --accent: #08080a;
+  --accent-hover: #1d1e24;
+  --tint: #efeff2;
+  --light: #efeff2;
+  --surface-soft: #f7f7f9;
+  --paper: #e8e9ee;
+  --gold: #794d0c;
+
+  /* 2. 交互与信号层（仅用于深底高亮或配 #0A0B0D 墨字，严禁浅底文字） */
+  --lime: #b8f200;
+  --lime-hover: #c7ff1a;
+  --lime-ink: #0a0b0d;
+  --focus-ring: #0b0b0e;
+
+  /* 3. 法律语义层（全量满足 WCAG AA >= 6.5:1） */
+  --occ-bg: #eaf0f4;
+  --occ-fg: #344657;
+  --occ-border: #c4d3de;
+
+  --agr-bg: #eaf1fc;
+  --agr-fg: #284f85;
+  --agr-border: #bdd1ee;
+
+  --est-bg: #f3edf8;
+  --est-fg: #60447d;
+  --est-border: #d6c3ea;
+
+  --ok-bg: #e8f5ec;
+  --ok-fg: #1b4d2e;
+  --ok-border: #b5dec2;
+
+  --warn-bg: #fcf3de;
+  --warn-fg: #794d0c;
+  --warn-border: #e6c987;
+
+  --danger-bg: #fcebed;
+  --danger-fg: #962b36;
+  --danger-border: #e6b8be;
+  --danger: #962b36;
+
+  --stale-bg: #fff0e2;
+  --stale-fg: #86450b;
+  --stale-border: #ebc39b;
+
+  /* 4. 排版、圆角、阴影与动效 */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+
+  --radius-card: 20px;
+  --radius-macro: 14px;
+  --radius-control: 10px;
+  --radius-overlay: 3px;
+  --radius-pill: 999px;
+
+  --shadow-card: 0 18px 42px rgba(11, 11, 14, 0.12);
+  --shadow-console: 0 24px 56px rgba(4, 4, 6, 0.42), inset 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-paper: 0 12px 32px rgba(11, 11, 14, 0.10);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --h: 64px;
+  color: var(--ink);
+  font: 14px/1.65 var(--font-sans);
+  background: var(--bg-alabaster);
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+body,
+h1,
+h2,
+h3,
+p,
+blockquote {
+  margin: 0;
+}
+a,
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+svg,
+img {
+  flex: none;
+  vertical-align: middle;
+}
+button,
+a {
+  cursor: pointer;
+  background: none;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  text-decoration: none;
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  transition:
+    background 0.16s var(--ease-out),
+    color 0.16s var(--ease-out),
+    border-color 0.16s var(--ease-out),
+    box-shadow 0.16s var(--ease-out),
+    transform 0.16s var(--ease-out);
+}
+button:hover,
+a:hover {
+  background: var(--pill-light);
+  color: var(--ink);
+}
+button:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 0;
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px rgba(11, 11, 14, 0.22);
+}
+[hidden] {
+  display: none !important;
+}
+h1 {
+  font-size: 28px;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+h2 {
+  font-size: 16px;
+  letter-spacing: -0.015em;
+}
+h3 {
+  font-size: 14px;
+}
+strong,
+b,
+h1,
+h2,
+h3 {
+  font-weight: 600;
+}
+small,
+.local,
+.crumb,
+.subtitle,
+.sep {
+  font-size: 13px;
+  color: var(--sub);
+  font-weight: 400;
+}
+p {
+  color: var(--sub);
+  margin: 14px 0;
+  line-height: 1.78;
+  overflow-wrap: anywhere;
+}
+small {
+  white-space: nowrap;
+}
+em,
+sup {
+  display: inline-block;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  background: var(--bg-alabaster);
+  color: var(--ink);
+  font-weight: 500;
+  font-style: normal;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.gold,
+.warn {
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+}
+.warn {
+  border-radius: var(--radius-control);
+  border: 1px solid var(--warn-border);
+  font-size: 13px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+
+/* Quicksilver 7px 信号点：默认静止；仅真实运行中任务可叠加 --pulse */
+.lime-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lime);
+  box-shadow: 0 0 0 1.5px rgba(8, 8, 10, 0.22);
+  display: inline-block;
+  flex: none;
+}
+.lime-dot--pulse {
+  position: relative;
+  box-shadow: 0 0 0 2px rgba(184, 242, 0, 0.26);
+  animation: qsLimePulse 2.4s var(--ease-out) infinite;
+}
+@keyframes qsLimePulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(184, 242, 0, 0.65);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(184, 242, 0, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(184, 242, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

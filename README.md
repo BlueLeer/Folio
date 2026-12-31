@@ -41,29 +41,50 @@ swiftc vision.swift -O -o vision
 
 > 也可以直接双击 `启动办案助手.command` 一键启动；详细交互说明见 [使用说明.md](./使用说明.md)。
 
+### 1.5 macOS 原生桌面应用（`Folio.app`）
+
+基于原生 **Swift + AppKit + WKWebView + Python Sidecar** 构建，数据默认独立落盘到 `~/Library/Application Support/Folio/data`，与只读 `.app` 包物理隔离：
+
+```sh
+# 开发模式（秒级构建 dist/Folio.app，复用本机 .venv 与可选模型）
+./desktop/macos/build_app.sh --mode dev
+
+# 独立分发模式（内置便携 Python 3.12 核心运行时，并打包压缩 DMG）
+./desktop/macos/build_app.sh --mode standalone --dmg
+
+# 打开桌面应用
+open dist/Folio.app
+```
+
 ### 2. 可选：本机离线 AI 与双引擎 OCR
 
-- **本机小模型（MLX，默认 `.models/qwen3-8b-4bit`，自动回退 `.models/qwen`）**：
+- **本机小模型（MLX）**：
   ```sh
   python3 -m venv .venv-ai
   .venv-ai/bin/pip install -r requirements-ai.txt
   ```
+  权重目录名为 `qwen3-8b-4bit`（须包含 `*.safetensors`；缺失时回退 `qwen`）。查找顺序：`LOCAL_AI_MODEL`（直接指定模型目录）→ `FOLIO_MODELS_DIR` → `<FOLIO_USER_DATA>/models`（桌面端）→ 项目内 `.models/`。子进程强制离线模式运行。
 - **离线 PaddleOCR（`PP-OCRv6`）**：
   ```sh
   python3.11 -m venv .venv-ocr
   .venv-ocr/bin/pip install -r requirements-ocr.txt
   ```
-- 若未配置上述可选环境，系统会自动以确定性规则与 Apple Vision 正常降级运行。
+  离线检测与识别权重须预先放置于 `~/.paddlex/official_models/PP-OCRv6_medium_det` 与 `~/.paddlex/official_models/PP-OCRv6_medium_rec`（运行时由 `sandbox-exec` 禁网隔离调用）。
+- **验证与降级说明**：若上述可选环境或权重缺失、或调用超时失败，系统会自动回退至确定性规则与 Apple Vision 首轮识别结果；可在界面右侧底部处理方式提示及「识别全文」双引擎差异栏核查实际生效状态，切勿将未就绪环境下的单引擎结果误作双引擎复核。
 
 ### 3. 运行回归测试
 
+日常本机快速自检可运行前两项；**修改代码或提交前必须按 [AGENTS.md](./AGENTS.md) 跑通全部三项（含 Playwright 合成 UI 核验）**：
+
 ```sh
-for f in test_*.py; do
+for f in tests/test_*.py; do
   .venv/bin/python "$f" || exit 1
 done
-node --check static/reader.js
-# 可选（若本机已安装 playwright）：
-# NODE_PATH=<playwright_parent_dir> node test_reader_ui.cjs
+for f in static/reader.js static/js/*.js; do
+  node --check "$f" || exit 1
+done
+# 将路径替换为本机安装 playwright 的 node_modules 目录：
+NODE_PATH="/path/to/playwright/node_modules" node tests/test_reader_ui.cjs
 ```
 
 ---
@@ -72,22 +93,23 @@ node --check static/reader.js
 
 | 文件 / 目录 | 说明 |
 |---|---|
-| `core.py` | 集中配置与公共底座（品牌色令牌、防越权词表、原子 JSON 读写、显式 A4 Word 与 ZIP 归一化） |
-| `app.py` / `jobs.py` | 本机多线程 Flask 服务、乐观锁与分案卷锁、统一导出封装、标准库后台任务队列 |
-| `ingest.py` / `vision.swift` / `photo.py` / `ocr_review.py` | 原件导入、渲染、Vision + 离线禁网 PaddleOCR 融合与低置信度降噪 |
-| `evidence.py` / `layout.py` / `reading.py` / `chat_summary.py` | 版面识别、段落聚合、重点排序与会话级聊天梳理 |
-| `ai_runner.py` / `local_ai.py` | 本机 MLX 流式推理调度器（带超时保护与回退） |
-| `cross_audit.py` / `case_facts.py` / `decisions.py` / `facts_export.py` | 跨材料核查、通用全案事实底座（`case-facts/1`）、律师裁决层与事实交付三格式导出 |
-| `snapshot.py` / `coverage.py` / `ledger.py` | WP1–WP3 信任底盘：三受众硬隔离只读快照、五层覆盖账本与异常队列、多凭证防重与跨合同分配台账 |
-| `deliverables.py` / `drafts.py` | WP4 交付底座：智能分组《证据目录》、委托人补证清单、内部核验底稿、6 列争点核验表与单案由 Word 初稿 |
-| `llm_bridge.py` / `facts_cli.py` / `reorganize.py` / `p1_benchmark.py` | 显式外发授权与审计桥接、CLI 精读工具、非破坏性重新整理、长卷陷阱与盲测评分基准 |
-| `static/` | 原生前端界面（`index.html`、`reader.js`、`reader.css` 等，无构建步骤） |
-| `test_*.py` / `reader_ui_fixture.py` / `test_reader_ui.cjs` | 20 组 Python 回归测试套件 + Playwright 端到端 UI 核验脚本（纯合成隔离样例） |
-| `samples/` / `示例文书/` / `packs/` / `word/` | 纯合成模拟案卷样例与旧版买卖合同演示模块 |
-| `AGENTS.md` | AI 编程助手与工程协作约束、数据契约及隐私红线 |
-| `DESIGN.md` | 视觉交互设计系统（Design Tokens / 叠层规范）与系统架构 |
-| `BOUNDARIES.md` | 产品定位、执业责任、隐私与工程边界规范 |
-| `ROADMAP.md` | 阶段路线图、验收门槛与现阶段不做清单 |
+| `app.py` | 精简本地服务入口（暴露 `app`、`PORT`、`ROOT` 及 `load/save/view` 便捷句柄） |
+| `folio/core/` | 基础设施底座：`config.py`（项目根路径、品牌色令牌、防越权词表、原子 JSON 与 A4 Word 确定性封装）、`jobs.py`（后台任务队列）、`store.py`（分案卷锁、读写、乐观锁与视图投影） |
+| `folio/web/` | Flask 应用工厂与 6 个分域 Blueprint：`routes_cases.py`、`routes_reading.py`、`routes_facts.py`、`routes_trust.py`、`routes_deliverables.py`、`routes_classic.py` 与 `helpers.py` |
+| `folio/ingest/` | 原件导入与识别：`scanner.py`（PDF/DOCX/图片渲染与 Apple Vision）、`photo.py` + `ocr_review.py`（禁网 PaddleOCR 融合）、`layout.py`（版面解析） |
+| `folio/ai/` | 模型调度层：`runner.py` + `local_ai.py`（本机 MLX 流式调度与超时回退）、`llm_bridge.py`（显式外发授权与审计桥接） |
+| `folio/reading/` | 单材料与全卷整理：`evidence.py`、`reading.py`、`chat_summary.py`、`cross_audit.py`、`reorganize.py`、`organizer.py` |
+| `folio/facts/` | 模式 A 全案事实层：`case_facts.py`（行号硬校验）、`decisions.py`（持久化律师裁决）、`exporter.py`（三格式交付导出与侧车过期追踪） |
+| `folio/trust/` | WP1–WP3 信任底盘：`snapshot.py`（三受众硬隔离只读快照）、`coverage.py`（五层覆盖账本与异常队列）、`ledger.py`（多凭证防重与跨合同分配台账） |
+| `folio/deliverables/` | WP4 交付底座：`deliverables.py`（智能分组《证据目录》、委托人补证清单、内部核验底稿）、`drafts.py`（6 列争点核验表与单案由 Word 初稿） |
+| `folio/classic/` | 向后兼容的旧版 `/classic` 买卖合同演示链路：`pack.py`、`skeleton.py`、`writer.py` |
+| `folio/cli/` | 命令行与基准工具：`facts_cli.py`、`p1_benchmark.py`、`bench_models.py`、`make_samples.py` |
+| `static/` | 零构建原生前端：`index.html`、`reader.js` 入口 + `static/js/`（14 个原生 ES 模块，共 15 个 JS 文件）、`reader.css` 入口 + `static/css/`（7 个分层样式表） |
+| `vision.swift` / `启动办案助手.command` | Apple Vision 原生 OCR 工具源码与双击一键启动脚本 |
+| `desktop/macos/` | 原生 macOS 桌面应用（Swift AppKit + WKWebView 壳、`make_icon.py` 高分图标生成与 `build_app.sh` `.app`/`.dmg` 一键打包脚本） |
+| `tests/` | 23 组 Python 回归测试套件（`tests/test_*.py`）+ Playwright 合成 UI 核验脚本（`tests/reader_ui_fixture.py`、`tests/test_reader_ui.cjs`） |
+| `samples/` / `示例文书/` / `packs/` | 纯合成模拟案卷样例与案由包配置 |
+| `AGENTS.md` / `DESIGN.md` / `BOUNDARIES.md` / `ROADMAP.md` / `使用说明.md` | 工程协作约束、视觉交互与架构规范、产品边界、阶段路线图与律师操作手册 |
 
 ---
 

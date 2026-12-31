@@ -46,7 +46,7 @@
 ## 四、数据隐私与本地 / 云端模型分工边界
 
 - **默认零外发（Local-First）**：
-  - 原件（PDF/图片/DOCX）、渲染页、OCR 全文、截图、裁决记录与运行日志**默认仅保存在本机 `data/` 目录**，且原件按 SHA-256 只读保存。
+  - 原件（PDF/图片/DOCX）、渲染页、OCR 全文、截图、裁决记录与运行日志**默认仅保存在本机 `data/` 目录**（macOS 原生桌面应用 `Folio.app` 默认保存在 `~/Library/Application Support/Folio/data`），且原件按 SHA-256 只读保存。
   - **严禁将任何真实案卷材料提交至 Git 仓库或默认上传至任何外部服务。**
   - 本机离线 OCR（Apple Vision + `sandbox-exec` 禁网 PaddleOCR）与本机小模型（MLX Qwen）默认离线运行。
 - **双档模型分工原则**：

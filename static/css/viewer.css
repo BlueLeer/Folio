@@ -1,0 +1,136 @@
+.viewer .strip {
+  padding: 0 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-white);
+}
+.viewer .strip > strong {
+  min-width: 0;
+  color: var(--ink);
+}
+.pager,
+.scale {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  gap: 3px;
+  flex: none;
+}
+.pager {
+  gap: 6px;
+}
+.scale {
+  justify-self: end;
+}
+.percent {
+  width: 46px;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+/* 注意：padding: 18px 与 static/js/viewer.js fitPage() 减去 36px 严格联动，禁止单方修改 */
+.paper {
+  background: var(--paper);
+  padding: 18px;
+  position: relative;
+  overscroll-behavior: contain;
+}
+.frame {
+  position: relative;
+  margin: 0 auto;
+  box-shadow: var(--shadow-paper);
+  background: var(--bg-white);
+  border: 1px solid rgba(11, 11, 14, 0.08);
+}
+.sheet {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+/* 强制不变量：扫描原图严禁加滤镜、透明度、混合模式或遮罩 */
+.sheet img {
+  width: 100%;
+  display: block;
+  pointer-events: none;
+  filter: none;
+  opacity: 1;
+}
+/* 定位高亮层（#point > .point）：深墨轮廓 + 酸橙细光环 + <=8% 透明填充，绝不遮字 */
+.point,
+.region,
+.mark {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  border-radius: var(--radius-overlay);
+  z-index: 6;
+}
+.point {
+  background: rgba(184, 242, 0, 0.08);
+  outline: 2px solid var(--bg-obsidian);
+  box-shadow: 0 0 0 2px rgba(184, 242, 0, 0.92);
+  outline-offset: 1px;
+}
+.mark {
+  padding: 0;
+  pointer-events: auto;
+  outline: 0;
+  background: rgba(255, 214, 88, 0.34);
+  z-index: 5;
+}
+.mark.comment {
+  background: rgba(11, 11, 14, 0.07);
+  box-shadow: inset 0 -2px var(--bg-obsidian);
+}
+.mark.underline {
+  background: none;
+  border-bottom: 2px solid #b4690e;
+  border-radius: 0;
+}
+.mark:hover {
+  background: rgba(255, 214, 88, 0.45);
+  outline: 2px solid var(--bg-obsidian);
+}
+.region {
+  background: rgba(184, 242, 0, 0.12);
+  outline: 1.5px solid var(--bg-obsidian);
+  outline-offset: 0;
+}
+.sourceBar {
+  display: flex;
+  justify-content: space-between;
+  color: var(--ink-muted);
+  font-size: 12px;
+  margin: 13px auto 4px;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+/* 悬浮操作条：Quicksilver 磨砂黑曜石胶囊栏 */
+.popup {
+  position: fixed;
+  background: rgba(8, 8, 10, 0.94);
+  backdrop-filter: blur(14px);
+  color: var(--ink-on-dark);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  padding: 4px;
+  gap: 2px;
+  border-radius: var(--radius-pill);
+  z-index: 9;
+  box-shadow: var(--shadow-console);
+}
+.popup button {
+  font-size: 12.5px;
+  padding: 6px 11px;
+  color: var(--ink-on-dark);
+}
+.popup button:hover {
+  background: var(--lime);
+  color: var(--lime-ink);
+}
