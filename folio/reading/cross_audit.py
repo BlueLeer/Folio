@@ -11,6 +11,8 @@ import re
 from collections import defaultdict
 from datetime import date
 
+from folio.core import doc_refs
+
 CLAUSE_NUM = re.compile(r"第([一二三四五六七八九十百\d]+)条")
 PAGE_FOOTER = re.compile(r"^\s*(\d{1,2})\s*$")
 DATE_RANGE = re.compile(
@@ -41,29 +43,132 @@ def _valid_id(code):
     return ID_CHECK_CHARS[sum(int(ch) * w for ch, w in zip(s[:17], ID_WEIGHTS)) % 11] == s[17]
 
 
-def _pick_item(doc, page=None, keyword=None):
-    """为前端跳转挑选该文档中真实存在的锚点 item（保证点击必定位、不报错）。"""
+def _find_page_match(doc, pattern):
+    """按页扫描 OCR 正文，返回首次命中的 (0-based page, Match) 列表，避免跨页拼接丢失真实页码。"""
+    hits = []
+    for pg, txt in enumerate(doc.get("text") or []):
+        for m in pattern.finditer(txt or ""):
+            hits.append((pg, m))
+    return hits
+
+
+def _pick_item_on_page(doc, page=None, keyword=None, *, strict_page=False):
+    """优先在指定页内匹配真实摘录；strict_page=True 时绝不跨页回退到第 1 页封面。"""
     items = doc.get("items") or []
     if not items:
         return None
-    pool = [x for x in items if page is None or x.get("page") == page] or items
+    if page is not None:
+        pool = [x for x in items if int(x.get("page") or 0) == int(page)]
+        if not pool:
+            if strict_page:
+                return None
+            pool = items
+    else:
+        pool = items
     if keyword:
         hit = next((x for x in pool if re.search(keyword, x.get("text", "") + x.get("title", ""))), None)
         if hit:
             return hit
+        if strict_page:
+            return None
     key_hit = next((x for x in pool if x.get("key")), None)
     return key_hit or pool[0]
 
 
-def _target(doc, it=None, page=None, keyword=None, label=None):
-    it = it or _pick_item(doc, page=page, keyword=keyword)
-    if not it:
+def _pick_spans_on_page(doc, page, keyword):
+    """在指定页的 OCR spans 中定位命中关键词的行，提供精准 span 级原图高亮。"""
+    if page is None or not keyword:
+        return [], []
+    matched = [
+        s
+        for s in (doc.get("spans") or [])
+        if int(s.get("page") or 0) == int(page) and re.search(keyword, str(s.get("text") or ""))
+    ]
+    if not matched:
+        return [], []
+    sids = [str(s["id"]) for s in matched if s.get("id")]
+    regs = [list(s["box"]) for s in matched if isinstance(s.get("box"), (list, tuple)) and len(s["box"]) == 4]
+    return sids, regs
+
+
+def _pick_item(doc, page=None, keyword=None):
+    """兼容旧调用签名：非严格页模式挑选锚点 item。"""
+    return _pick_item_on_page(doc, page=page, keyword=keyword, strict_page=False)
+
+
+def _target(doc, it=None, page=None, keyword=None, label=None, *, idx=None, role="", snippet="", strict_page=False):
+    if not isinstance(doc, dict) or not doc.get("id"):
         return None
-    return dict(
-        doc=doc["id"],
-        item=it["id"],
-        title=label or doc.get("title", doc["id"]),
-        page=it.get("page", page or 0),
+    ref_idx = idx if idx is not None else doc_refs.build_index({"docs": [doc]})
+    if it is not None:
+        return doc_refs.make_target(
+            ref_idx,
+            doc,
+            page=it.get("page", page or 0),
+            item=it,
+            role=role,
+            snippet=snippet,
+            label=label,
+        )
+    if strict_page and page is not None:
+        matched_it = _pick_item_on_page(doc, page=page, keyword=keyword, strict_page=True)
+        if matched_it:
+            return doc_refs.make_target(
+                ref_idx,
+                doc,
+                page=page,
+                item=matched_it,
+                role=role,
+                snippet=snippet,
+                label=label,
+            )
+        sids, regs = _pick_spans_on_page(doc, page, keyword)
+        if sids:
+            return doc_refs.make_target(
+                ref_idx,
+                doc,
+                page=page,
+                item="",
+                sids=sids,
+                regions=regs,
+                precision="span",
+                role=role,
+                snippet=snippet,
+                label=label,
+            )
+        # 无法定位到具体摘录或行时，诚实定位到该准确页的整页视图，绝不跳错页到第 1 页封面
+        return doc_refs.make_target(
+            ref_idx,
+            doc,
+            page=page,
+            item="",
+            sids=[],
+            regions=[],
+            precision="page",
+            role=role,
+            snippet=snippet,
+            label=label,
+        )
+    picked = _pick_item_on_page(doc, page=page, keyword=keyword, strict_page=False)
+    if picked:
+        return doc_refs.make_target(
+            ref_idx,
+            doc,
+            page=picked.get("page", page or 0),
+            item=picked,
+            role=role,
+            snippet=snippet,
+            label=label,
+        )
+    return doc_refs.make_target(
+        ref_idx,
+        doc,
+        page=page or 0,
+        item="",
+        precision="page",
+        role=role,
+        snippet=snippet,
+        label=label,
     )
 
 
@@ -213,7 +318,8 @@ def detect_photo_contract_groups(case):
     return out
 
 
-def _audit_multipage_roles(case):
+def _audit_multipage_roles(case, idx=None):
+    idx = idx or doc_refs.build_index(case)
     findings = []
     foreign_roles = {"快递底单", "明细统计表", "银行回单", "发票", "收据", "医疗文书", "考勤记录"}
     for d in case.get("docs", []):
@@ -232,12 +338,20 @@ def _audit_multipage_roles(case):
                     continue
             parts = []
             targets = []
+            d_label = idx.doc_label(d)
             for r in roles:
                 if r["role"] == "空白页":
                     continue
                 extra = f"（单号 {r['tracking_no']}）" if r.get("tracking_no") else ""
                 parts.append(f"第{r['page'] + 1}页 {r['role']}{extra}")
-                t = _target(d, page=r["page"], label=f"{d['title']} · 第{r['page'] + 1}页")
+                t = _target(
+                    d,
+                    page=r["page"],
+                    idx=idx,
+                    role=r["role"],
+                    snippet=r.get("tracking_no") or "",
+                    strict_page=True,
+                )
                 if t:
                     targets.append(t)
             if targets:
@@ -250,18 +364,24 @@ def _audit_multipage_roles(case):
                     advice = "审查时请注意分别核对正文内容与附表备注。"
                 else:
                     advice = "审查时请注意按各页文书性质分别核对。"
+                body_text = f"本文件含 {len(distinct)} 类页面：{'、'.join(parts)}。{advice}"
                 findings.append(
                     dict(
-                        topic=f"多页异构材料 · {d['id']}",
-                        text=f"本文件含 {len(distinct)} 类页面：{'、'.join(parts)}。{advice}",
+                        rule_id="multipage_heterogeneous",
+                        topic_base="多页异构材料",
+                        topic=f"多页异构材料 · {d_label}",
+                        text=body_text,
+                        semantic_basis=dict(roles=distinct, parts=parts),
+                        legacy_v1=dict(topic=f"多页异构材料 · {d['id']}", text=body_text),
                         targets=targets,
                     )
                 )
     return findings
 
 
-def _audit_same_day_timestamps(case):
+def _audit_same_day_timestamps(case, idx=None):
     """同日精确时刻对照（考勤进出场 HH:MM vs 医疗报告时间 HH:MM），仅作中性待核提示。"""
+    idx = idx or doc_refs.build_index(case)
     att_by_day = defaultdict(list)
     rep_by_day = defaultdict(list)
     for d in case.get("docs", []):
@@ -292,24 +412,32 @@ def _audit_same_day_timestamps(case):
             in_t = ins[0] if ins else ""
             for rd, rit, rep_t in reps:
                 if rep_t[:5] < out_t[:5] and (not in_t or rep_t[:5] > in_t[:5]):
-                    t1, t2 = _target(ad, ait), _target(rd, rit)
+                    t1 = _target(ad, ait, idx=idx, role="考勤出场", snippet=out_t[:5])
+                    t2 = _target(rd, rit, idx=idx, role="检查报告", snippet=rep_t[:5])
                     if t1 and t2:
                         in_note = f"（当日进场 {in_t[:5]}）" if in_t else ""
+                        topic = f"同日时刻待核 · {day_str}"
+                        text = (
+                            f"检查报告时间为 {rep_t[:5]}，早于当日考勤出场时间 {out_t[:5]}{in_note}。"
+                            "报告时间、到院时间与考勤打卡时间含义各自独立，请结合就医与离场经过核实。"
+                        )
                         findings.append(
                             dict(
-                                topic=f"同日时刻待核 · {day_str}",
-                                text=(
-                                    f"检查报告时间为 {rep_t[:5]}，早于当日考勤出场时间 {out_t[:5]}{in_note}。"
-                                    "报告时间、到院时间与考勤打卡时间含义各自独立，请结合就医与离场经过核实。"
-                                ),
+                                rule_id="same_day_timestamp",
+                                topic_base=topic,
+                                topic=topic,
+                                text=text,
+                                semantic_basis=dict(day=day_str, rep_t=rep_t[:5], out_t=out_t[:5], in_t=in_t[:5]),
+                                legacy_v1=dict(topic=topic, text=text),
                                 targets=[t1, t2],
                             )
                         )
     return findings
 
 
-def _audit_bank_project_echo(case):
+def _audit_bank_project_echo(case, idx=None):
     """缺对方户名的银行流水详情 vs 同案他笔专户/考勤项目代号候选呼应。"""
+    idx = idx or doc_refs.build_index(case)
     missing_cp = []
     project_refs = []
     for d in case.get("docs", []):
@@ -342,36 +470,46 @@ def _audit_bank_project_echo(case):
             inter = mcodes & rcodes
             if inter:
                 shared |= inter
-                t = _target(rd, rit)
+                t = _target(rd, rit, idx=idx, role="呼应材料")
                 if t and not any(x["doc"] == t["doc"] for x in matched_refs):
                     matched_refs.append(t)
         if matched_refs and shared:
-            mt = _target(md, mit)
+            mt = _target(md, mit, idx=idx, role="缺户名流水")
             if mt:
                 code_str = "、".join(sorted(shared))
+                m_lbl = idx.doc_label(md, book=True)
+                legacy_text = (
+                    f"{md['title']} 缺对方户名，但详情栏含代号“{code_str}”（{mtxt}），"
+                    "与同卷他份材料项目名称呼应。仅作核查线索，付款主体仍需完整银行回单核实。"
+                )
                 findings.append(
                     dict(
+                        rule_id="bank_project_echo",
+                        topic_base="项目代号候选呼应",
                         topic="项目代号候选呼应",
                         text=(
-                            f"{md['title']} 缺对方户名，但详情栏含代号“{code_str}”（{mtxt}），"
-                            f"与同卷他份材料项目名称呼应。仅作核查线索，付款主体仍需完整银行回单核实。"
+                            f"{m_lbl} 缺对方户名，但详情栏含代号“{code_str}”（{mtxt}），"
+                            "与同卷他份材料项目名称呼应。仅作核查线索，付款主体仍需完整银行回单核实。"
                         ),
-                        targets=[mt] + matched_refs[:3],
+                        semantic_basis=dict(codes=sorted(shared), detail=mtxt),
+                        legacy_v1=dict(topic="项目代号候选呼应", text=legacy_text),
+                        targets=[mt] + matched_refs,
                     )
                 )
     return findings
 
 
-def _audit_salary_delta(case):
+def _audit_salary_delta(case, idx=None):
     """不同文书间月薪标准差异待核（如合同约定基本工资 vs 单方调岗通知薪酬标准）。"""
+    idx = idx or doc_refs.build_index(case)
     found = []
     for d in case.get("docs", []):
         if d.get("profile") == "chat":
             continue
-        full = "\n".join(d.get("text") or [])
-        m = SALARY_RE.search(full)
-        if not m:
+        hits = _find_page_match(d, SALARY_RE)
+        if not hits:
             continue
+        pg, m = hits[0]
         raw_amt = m.group(1).replace(",", "")
         try:
             amt = float(raw_amt)
@@ -379,9 +517,18 @@ def _audit_salary_delta(case):
             continue
         if amt < 500 or amt > 500000:
             continue
-        is_notice = bool(re.search(r"通知书|调整|调岗", d.get("title", "") + full[:120]))
+        full_head = "\n".join(d.get("text") or [])[:120]
+        is_notice = bool(re.search(r"通知书|调整|调岗", d.get("title", "") + full_head))
         nature = "单方通知" if is_notice else "合同约定"
-        t = _target(d, keyword=re.escape(m.group(1)))
+        t = _target(
+            d,
+            page=pg,
+            keyword=re.escape(m.group(1)),
+            idx=idx,
+            role=nature,
+            snippet=m.group(0),
+            strict_page=True,
+        )
         if t:
             found.append((d, amt, m.group(0), nature, t))
 
@@ -395,33 +542,67 @@ def _audit_salary_delta(case):
     lo = min(found, key=lambda x: x[1])
     if hi[0]["id"] == lo[0]["id"] or (hi[1] - lo[1]) / max(hi[1], 1) < 0.15:
         return []
+    # 保留全部涉薪资材料作为跳转目标（高低两份居前）
+    targets = [hi[4], lo[4]]
+    seen_dids = {hi[0]["id"], lo[0]["id"]}
+    for item in found:
+        if item[0]["id"] not in seen_dids:
+            seen_dids.add(item[0]["id"])
+            targets.append(item[4])
+    hi_lbl = idx.doc_label(hi[0], book=True)
+    lo_lbl = idx.doc_label(lo[0], book=True)
     return [
         dict(
+            rule_id="salary_standard_delta",
+            topic_base="薪资标准差异待核",
             topic="薪资标准差异待核",
             text=(
-                f"{hi[0]['id']}（{hi[3]}）记载“{hi[2]}”，"
-                f"{lo[0]['id']}（{lo[3]}）记载“{lo[2]}”。"
+                f"{hi_lbl}（{hi[3]}）记载“{hi[2]}”，"
+                f"{lo_lbl}（{lo[3]}）记载“{lo[2]}”。"
                 "两份文书性质、计薪口径及实际发放情况各自独立，请对照工资流水与签收情况核实。"
             ),
-            targets=[hi[4], lo[4]],
+            semantic_basis=dict(
+                hi_amt=round(hi[1], 2),
+                lo_amt=round(lo[1], 2),
+                hi_snippet=hi[2],
+                lo_snippet=lo[2],
+            ),
+            legacy_v1=dict(
+                topic="薪资标准差异待核",
+                text=(
+                    f"{hi[0]['id']}（{hi[3]}）记载“{hi[2]}”，"
+                    f"{lo[0]['id']}（{lo[3]}）记载“{lo[2]}”。"
+                    "两份文书性质、计薪口径及实际发放情况各自独立，请对照工资流水与签收情况核实。"
+                ),
+            ),
+            targets=targets,
         )
     ]
 
 
-def _audit_id_ocr_anomalies(case):
+def _audit_id_ocr_anomalies(case, idx=None):
     """同案证件号疑似手写/扫描 OCR 错读双出处提示（绝不自动覆写原值）。"""
+    idx = idx or doc_refs.build_index(case)
     valid_ids = []
     bad_ids = []
     for d in case.get("docs", []):
         if d.get("profile") == "chat":
             continue
-        full = "\n".join(d.get("text") or [])
-        for m in NEAR_ID_RE.finditer(full):
+        for pg, m in _find_page_match(d, NEAR_ID_RE):
             raw = m.group(1)
-            t = _target(d, keyword=re.escape(raw[:8]))
+            is_ok = _valid_id(raw)
+            t = _target(
+                d,
+                page=pg,
+                keyword=re.escape(raw[:8]),
+                idx=idx,
+                role="清晰对照页" if is_ok else "异常识别页",
+                snippet=raw.upper() if is_ok else raw,
+                strict_page=True,
+            )
             if not t:
                 continue
-            if _valid_id(raw):
+            if is_ok:
                 valid_ids.append((d, raw.upper(), t))
             else:
                 bad_ids.append((d, raw, t))
@@ -433,35 +614,59 @@ def _audit_id_ocr_anomalies(case):
         peers = [v for v in valid_ids if v[0]["id"] != bd["id"] and v[1][:6] == braw[:6]]
         if not peers:
             continue
-        clean_id = peers[0][1]
         peer_targets = []
+        peer_entries = []
         seen_docs = set()
-        for pd, _, pt in peers:
+        for pd, clean_val, pt in peers:
             if pd["id"] not in seen_docs:
                 seen_docs.add(pd["id"])
                 peer_targets.append(pt)
+                peer_entries.append((pd, clean_val))
+        distinct_clean = list(dict.fromkeys(cv for _, cv in peer_entries))
+        bd_lbl = idx.doc_label(bd)
+        bd_book = idx.doc_label(bd, book=True)
+        peer_books = "、".join(idx.doc_label(pd, book=True) for pd, _ in peer_entries[:3])
+        if len(peer_entries) > 3:
+            peer_books += f" 等 {len(peer_entries)} 份材料"
+        if len(distinct_clean) == 1:
+            peer_desc = f"同卷 {peer_books} 记载清晰证件号 {distinct_clean[0]}。"
+        else:
+            peer_desc = (
+                "同卷 "
+                + "、".join(f"{idx.doc_label(pd, book=True)}（{cv}）" for pd, cv in peer_entries[:3])
+                + " 记载了不同清晰证件号，请分别对照核实。"
+            )
+        legacy_text = (
+            f"{bd['id']} 身份证号栏识别为“{braw}”（位数或校验位异常，疑似手写/扫描错读）；"
+            f"同卷 {'、'.join(p['doc'] for p in peer_targets[:2])} 记载清晰证件号 {distinct_clean[0]}。"
+            "系统不作自动替换，请对照原图核实是否为同一主体。"
+        )
         findings.append(
             dict(
-                topic=f"证件号 OCR 异常待核 · {bd['id']}",
+                rule_id="id_ocr_anomaly",
+                topic_base="证件号 OCR 异常待核",
+                topic=f"证件号 OCR 异常待核 · {bd_lbl}",
                 text=(
-                    f"{bd['id']} 身份证号栏识别为“{braw}”（位数或校验位异常，疑似手写/扫描错读）；"
-                    f"同卷 {'、'.join(p['doc'] for p in peer_targets[:2])} 记载清晰证件号 {clean_id}。"
+                    f"{bd_book} 身份证号栏识别为“{braw}”（位数或校验位异常，疑似手写/扫描错读）；"
+                    f"{peer_desc}"
                     "系统不作自动替换，请对照原图核实是否为同一主体。"
                 ),
-                targets=[bt] + peer_targets[:2],
+                semantic_basis=dict(bad_raw=braw, peer_ids=sorted(distinct_clean)),
+                legacy_v1=dict(topic=f"证件号 OCR 异常待核 · {bd['id']}", text=legacy_text),
+                targets=[bt] + peer_targets,
             )
         )
     return findings
 
 
-def _audit_period_chat_overlap(case):
+def _audit_period_chat_overlap(case, idx=None):
     """非聊天通知/统计表所涉日期区间 × 微信/短信正文时间标记的同日重合线索。"""
+    idx = idx or doc_refs.build_index(case)
     periods = []
     for d in case.get("docs", []):
         if d.get("profile") == "chat":
             continue
-        full = "\n".join(d.get("text") or [])
-        for m in DATE_RANGE.finditer(full):
+        for pg, m in _find_page_match(d, DATE_RANGE):
             y1, m1, d1, y2, m2, d2 = m.groups()
             y2 = y2 or y1
             try:
@@ -471,7 +676,15 @@ def _audit_period_chat_overlap(case):
                 continue
             # 聚焦 15 天至 180 天内的涉争议期间（排除 3 年期合同期限）
             if 15 <= (e_dt - s_dt).days <= 180:
-                t = _target(d, keyword=f"{y1}年{m1}月{d1}日")
+                t = _target(
+                    d,
+                    page=pg,
+                    keyword=f"{y1}年{m1}月{d1}日",
+                    idx=idx,
+                    role="期间主文书",
+                    snippet=f"{s_dt.isoformat()} 至 {e_dt.isoformat()}",
+                    strict_page=True,
+                )
                 if t:
                     periods.append((d, s_dt, e_dt, t))
                     break
@@ -505,35 +718,56 @@ def _audit_period_chat_overlap(case):
                 continue
             if s_dt <= cdt <= e_dt:
                 if cd["id"] not in matched_docs:
-                    t = _target(cd, cit)
+                    t = _target(cd, cit, idx=idx, role="同期沟通", snippet=lbl)
                     if t:
                         matched_docs[cd["id"]] = t
                 if lbl not in matched_labels:
                     matched_labels.append(lbl)
         if len(matched_docs) >= 2:
             sample_days = "、".join(matched_labels[:5])
+            pd_lbl = idx.doc_label(pd)
+            pd_book = idx.doc_label(pd, book=True)
+            legacy_text = (
+                f"{pd['id']} 涉及期间 {s_dt.isoformat()} 至 {e_dt.isoformat()}，"
+                f"卷内共有 {len(matched_docs)} 份微信/短信截图正文时间标记落在该期间内（含 {sample_days} 等）。"
+                "仅提示时间重合，具体内容及是否系履行职务需逐条核对原件。"
+            )
             findings.append(
                 dict(
-                    topic=f"同期沟通记录线索 · {pd['id']}",
+                    rule_id="period_chat_overlap",
+                    topic_base="同期沟通记录线索",
+                    topic=f"同期沟通记录线索 · {pd_lbl}",
                     text=(
-                        f"{pd['id']} 涉及期间 {s_dt.isoformat()} 至 {e_dt.isoformat()}，"
+                        f"{pd_book} 涉及期间 {s_dt.isoformat()} 至 {e_dt.isoformat()}，"
                         f"卷内共有 {len(matched_docs)} 份微信/短信截图正文时间标记落在该期间内（含 {sample_days} 等）。"
                         "仅提示时间重合，具体内容及是否系履行职务需逐条核对原件。"
                     ),
-                    targets=[pt] + list(matched_docs.values())[:5],
+                    semantic_basis=dict(
+                        start=s_dt.isoformat(),
+                        end=e_dt.isoformat(),
+                        chat_count=len(matched_docs),
+                        days=matched_labels[:8],
+                    ),
+                    legacy_v1=dict(topic=f"同期沟通记录线索 · {pd['id']}", text=legacy_text),
+                    targets=[pt] + list(matched_docs.values()),
                 )
             )
     return findings
 
 
-def _audit_photo_contract_groups(case):
+def _audit_photo_contract_groups(case, idx=None):
+    idx = idx or doc_refs.build_index(case)
     groups = detect_photo_contract_groups(case)
     findings = []
     docs_by_id = {d["id"]: d for d in case.get("docs", [])}
     for g in groups:
-        d_first = docs_by_id.get(g["docs"][0])
-        d_last = docs_by_id.get(g["docs"][-1])
-        targets = [t for t in (_target(d_first), _target(d_last)) if t]
+        grp_docs = [docs_by_id[did] for did in g["docs"] if did in docs_by_id]
+        targets = [
+            t
+            for k, d_obj in enumerate(grp_docs, 1)
+            for t in (_target(d_obj, idx=idx, role=f"第{k}页"),)
+            if t
+        ]
         if not targets:
             continue
         pg_note = (
@@ -541,13 +775,27 @@ def _audit_photo_contract_groups(case):
             if len(g["page_numbers"]) >= 2
             else ""
         )
+        first_lbl = idx.doc_label(grp_docs[0], book=True)
+        last_lbl = idx.doc_label(grp_docs[-1], book=True)
+        legacy_text = (
+            f"检测到 {len(g['docs'])} 份连续单页拍照材料（{g['docs'][0]} 至 {g['docs'][-1]}，"
+            f"共见 {g['clause_count']} 处条款号{pg_note}），疑似同一份《{g['title']}》。"
+            "已建立可撤销逻辑归组并保持原页与坐标独立，合并前请核对封面与骑缝。"
+        )
         findings.append(
             dict(
-                topic=f"多页拍照合同归组建议 · {g['docs'][0]}–{g['docs'][-1]}",
+                rule_id="photo_contract_group",
+                topic_base="多页拍照合同归组建议",
+                topic=f"多页拍照合同归组建议 · {g['title']}（{len(g['docs'])}页）",
                 text=(
-                    f"检测到 {len(g['docs'])} 份连续单页拍照材料（{g['docs'][0]} 至 {g['docs'][-1]}，"
+                    f"检测到 {len(g['docs'])} 份连续单页拍照材料（首份 {first_lbl} 至末份 {last_lbl}，"
                     f"共见 {g['clause_count']} 处条款号{pg_note}），疑似同一份《{g['title']}》。"
                     "已建立可撤销逻辑归组并保持原页与坐标独立，合并前请核对封面与骑缝。"
+                ),
+                semantic_basis=dict(title=g["title"], doc_count=len(g["docs"]), clause_count=g["clause_count"]),
+                legacy_v1=dict(
+                    topic=f"多页拍照合同归组建议 · {g['docs'][0]}–{g['docs'][-1]}",
+                    text=legacy_text,
                 ),
                 targets=targets,
             )
@@ -719,12 +967,13 @@ def build_structured_cues(case, *, use_ai=False, model_dir=None):
 def audit(case):
     """汇总全部确定性跨文档核查线索（不修改原件、自动排除已忽略材料、全部双侧/多侧锚定）。"""
     active_case = dict(case, docs=[d for d in (case.get("docs") or []) if not d.get("ignored")])
+    idx = doc_refs.build_index(active_case)
     out = []
-    out.extend(_audit_multipage_roles(active_case))
-    out.extend(_audit_same_day_timestamps(active_case))
-    out.extend(_audit_bank_project_echo(active_case))
-    out.extend(_audit_salary_delta(active_case))
-    out.extend(_audit_id_ocr_anomalies(active_case))
-    out.extend(_audit_period_chat_overlap(active_case))
-    out.extend(_audit_photo_contract_groups(active_case))
+    out.extend(_audit_multipage_roles(active_case, idx=idx))
+    out.extend(_audit_same_day_timestamps(active_case, idx=idx))
+    out.extend(_audit_bank_project_echo(active_case, idx=idx))
+    out.extend(_audit_salary_delta(active_case, idx=idx))
+    out.extend(_audit_id_ocr_anomalies(active_case, idx=idx))
+    out.extend(_audit_period_chat_overlap(active_case, idx=idx))
+    out.extend(_audit_photo_contract_groups(active_case, idx=idx))
     return out

@@ -478,6 +478,84 @@ dialog[open] .pending-drawer-wrap {
   margin: 0 0 8px;
   line-height: 1.5;
 }
+.pd-targets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+.pd-tg-label {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-right: 2px;
+}
+.pd-tg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-alabaster);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.pd-tg-chip:hover {
+  background: var(--surface-tint);
+  border-color: var(--accent);
+}
+.pd-tg-chip.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg-white);
+}
+.pd-tg-chip.is-active .pd-tg-role {
+  background: var(--bg-white);
+  color: var(--accent);
+}
+.pd-tg-chip.is-muted {
+  opacity: 0.62;
+  border-style: dashed;
+}
+.pd-tg-role {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-white);
+  color: var(--sub);
+}
+.pd-tg-more,
+.tg-more {
+  display: inline-block;
+}
+.pd-tg-more summary,
+.tg-more summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--sub);
+  list-style: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--line-strong);
+}
+.pd-tg-more summary::-webkit-details-marker,
+.tg-more summary::-webkit-details-marker {
+  display: none;
+}
+.pd-tg-more[open] {
+  width: 100%;
+}
+.pd-tg-more-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
 .pd-empty {
   font-size: 12.5px;
   color: var(--ink-muted);

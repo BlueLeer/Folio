@@ -768,6 +768,68 @@ def test_recompose_multi_split_extract_reorder_and_conservation():
     assert before_refs == Counter(tuple(r) for doc in c["docs"] for r in doc["refs"])
 
 
+def test_applied_category_proposal_does_not_reappear():
+    """应用「通知与函件」等分类建议后，再次生成规则或外部提案不得重复弹出同名空操作建议。"""
+    c = _build_synthetic_case()
+    # 1) 初始状态：2 份通知书均在「其他材料」，应检出「通知与函件」建议
+    p1 = organizer.generate_plan(c, engine="rules")
+    cat1 = [x for x in p1["category_proposals"] if x["name"] == "通知与函件"]
+    assert len(cat1) == 1 and set(cat1[0]["docs"]) == {"E05", "E07"}
+
+    # 2) 应用该分类建议
+    reading.apply(
+        c,
+        dict(
+            op="apply_plan",
+            expected_case_version=c["version"],
+            plan=dict(
+                categories=["通知与函件"],
+                merges=[],
+                moves=[dict(docs=cat1[0]["docs"], category="通知与函件")],
+                ignores=[],
+            ),
+        ),
+        None,
+        lambda x: x,
+    )
+    assert reading.get(c["docs"], "E05")["category"] == "通知与函件"
+    assert reading.get(c["docs"], "E07")["category"] == "通知与函件"
+
+    # 3) 再次生成规则建议：不得再出现「通知与函件」
+    p2 = organizer.generate_plan(c, engine="rules")
+    assert not any(x["name"] == "通知与函件" for x in p2["category_proposals"]), p2["category_proposals"]
+
+    # 4) 即便外部大模型仍重复返回同名空操作提案，本地校验也必须直接过滤
+    raw_llm = dict(
+        case_overview="测试",
+        merge_proposals=[],
+        category_proposals=[dict(name="通知与函件", reason="重复建议", docs=["E05", "E07"])],
+        move_proposals=[],
+        ignore_proposals=[],
+    )
+    guarded = organizer.validate_and_guard_plan(c, raw_llm, engine="cli:codex")
+    assert not guarded["category_proposals"]
+
+    # 5) 若新补入第 3 份独立通知书在其他分类，应转为单件移入「通知与函件」，而非重提整组
+    c["docs"].append(
+        dict(
+            id="E99",
+            title="律师函",
+            category="其他材料",
+            pages=1,
+            refs=[["E99", 0]],
+            text=["律师函：请于三日内办理工作交接并结清款项"],
+            spans=[],
+            items=[],
+            checked=False,
+            ignored=False,
+        )
+    )
+    p3 = organizer.generate_plan(c, engine="rules")
+    assert not any(x["name"] == "通知与函件" for x in p3["category_proposals"])
+    assert any(m["doc"] == "E99" and m["to_category"] == "通知与函件" for m in p3["move_proposals"])
+
+
 if __name__ == "__main__":
     test_custom_groups_batch_move_and_atomic_undo()
     test_multi_merge_chat_rebind_ledger_and_split()
@@ -775,4 +837,5 @@ if __name__ == "__main__":
     test_top_down_desensitize_interpolation_neutrality_and_guardrail()
     test_flask_api_cli_multi_json_audit_and_delete_isolation()
     test_recompose_multi_split_extract_reorder_and_conservation()
+    test_applied_category_proposal_does_not_reappear()
     print("PASS 材料目录提效与自上而下智能整理全量测试通过（含第1轮GPT审核全部高/中/低修复回归）")

@@ -6,7 +6,7 @@ import { busy, close, dialog, toast } from './ui.js'
 import { api, save, triggerExportDownload } from './api.js'
 import { trackJob } from './jobs.js'
 import { draw, select, showWorkspace } from './viewer.js'
-import { pendingButtonHtml } from './pending_drawer.js'
+import { navigateToTarget, pendingButtonHtml } from './pending_drawer.js'
 
 export function reviewToolsParts() {
   const classic = S.c.docs.some((x) => x.kind !== '其他') || S.c.demo
@@ -89,7 +89,7 @@ export function renderTimelineView(deliv) {
       items
         .map((fr) => {
           const pills = (fr.recs || [])
-            .map((r) => btn('seefact:' + reg(r), esc(`${r.d} · 第${(r.page || 0) + 1}页`) + icon('loc', 12), 'anchor'))
+            .map((r) => btn('seefact:' + reg(r), esc(`${byId(r.d)?.title || r.doc_title || '相关材料'} · 第${(r.page || 0) + 1}页`) + icon('loc', 12), 'anchor'))
             .join('')
           const stateBadge = fr.stmt_only
             ? '<span class="f-tag warn">单方陈述</span>'
@@ -116,15 +116,37 @@ export function renderTimelineView(deliv) {
     )
   }
   const all = deliv.chronicle || []
-  const buckets = {}
+  const buckets = new Map()
   for (const fr of all) {
-    const keys =
-      S.tlGroupBy === 'type'
-        ? [fr.type_label || fr.t]
-        : [...new Set((fr.recs || []).map((r) => `${r.d} · ${r.doc_title || r.d}`))]
-    for (const k of keys) (buckets[k] ||= []).push(fr)
+    if (S.tlGroupBy === 'type') {
+      const k = fr.type_label || fr.t
+      if (!buckets.has(k)) buckets.set(k, { label: k, list: [] })
+      buckets.get(k).list.push(fr)
+    } else {
+      const seenDocIds = new Set()
+      for (const r of fr.recs || []) {
+        if (!r.d || seenDocIds.has(r.d)) continue
+        seenDocIds.add(r.d)
+        if (!buckets.has(r.d)) {
+          buckets.set(r.d, { label: byId(r.d)?.title || r.doc_title || '相关材料', list: [] })
+        }
+        buckets.get(r.d).list.push(fr)
+      }
+    }
   }
-  return switcher + Object.entries(buckets).map(([k, list]) => renderRows(k, list)).join('')
+  // 若按材料泳道有两份完全同名材料，按稳定出现顺序自动附加“第1份/第2份”消歧
+  if (S.tlGroupBy !== 'type') {
+    const labelCount = {}
+    for (const b of buckets.values()) labelCount[b.label] = (labelCount[b.label] || 0) + 1
+    const seenLabel = {}
+    for (const b of buckets.values()) {
+      if (labelCount[b.label] > 1) {
+        seenLabel[b.label] = (seenLabel[b.label] || 0) + 1
+        b.label = `${b.label}（第${seenLabel[b.label]}份）`
+      }
+    }
+  }
+  return switcher + [...buckets.values()].map((b) => renderRows(b.label, b.list)).join('')
 }
 
 export function renderMatrixView(deliv) {
@@ -135,7 +157,7 @@ export function renderMatrixView(deliv) {
     S.factLinks.push({ doc: it.d, item: it.item, page: it.page, regions: it.regions, sids: it.sids })
     return idx
   }
-  const head = mx.cols.map((col) => `<th title="${esc(col.title)}">${esc(col.id)}<br><small>${esc(col.title.slice(0, 8))}</small></th>`).join('')
+  const head = mx.cols.map((col) => `<th title="${esc(col.title)}">${esc(col.title.slice(0, 10))}</th>`).join('')
   const body = mx.rows
     .map((row) => {
       const tds = mx.cols
@@ -266,7 +288,8 @@ export function renderCaseFacts(cf) {
           sids: r.sids,
           title: r.doc_title || r.d,
         })
-        const meta = [r.d, `第${(r.page || 0) + 1}页`, r.s || r.raw, r.amt != null ? `${Number(r.amt).toLocaleString()}元` : '', r.nature]
+        const docName = byId(r.d)?.title || r.doc_title || '相关材料'
+        const meta = [docName, `第${(r.page || 0) + 1}页`, r.s || r.raw, r.amt != null ? `${Number(r.amt).toLocaleString()}元` : '', r.nature]
           .filter(Boolean)
           .join(' · ')
         return `<div class="f-rec">${btn('seefact:' + idx, esc(meta) + icon('loc', 13), 'anchor')}<small>“${esc(r.q)}”</small></div>`
@@ -438,7 +461,7 @@ export function diffTable(diff) {
   const changes = (diff.doc_changes || [])
     .map(
       (ch) =>
-        `<div class="diff-row">${btn('jumpdoc:' + ch.doc, esc(ch.doc) + ' · ' + esc(ch.filename), 'anchor')}<span>${esc(ch.summary)}</span></div>`,
+        `<div class="diff-row">${btn('jumpdoc:' + ch.doc, esc(byId(ch.doc)?.title || ch.title || ch.filename), 'anchor')}<span>${esc(ch.summary)}</span></div>`,
     )
     .join('')
   return (
@@ -479,21 +502,7 @@ export function reviewList() {
 
 export function jumpTarget(link) {
   if (!link) return
-  const targetDoc = byId(link.doc)
-  if (!targetDoc) return
-  close()
-  showWorkspace('reading')
-  select(targetDoc, link.page || 0)
-  const matchedItem = link.item ? item(link.item) : null
-  if (link.regions && link.regions.length) {
-    S.focus = matchedItem ? { ...matchedItem, regions: link.regions } : { page: link.page || 0, regions: link.regions }
-    if (matchedItem) S.expanded = !matchedItem.key
-  } else if (matchedItem) {
-    S.focus = matchedItem
-    S.expanded = !S.focus.key
-  }
-  draw()
-  $('.entry.on')?.scrollIntoView({ block: 'nearest' })
+  navigateToTarget(link, { closeModal: true })
 }
 
 export function jumpCheck(n, i) {

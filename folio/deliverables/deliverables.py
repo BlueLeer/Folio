@@ -21,6 +21,7 @@ from datetime import datetime
 
 from folio.reading import chat_summary
 from folio.core import config as core
+from folio.core import doc_refs
 from folio.reading import cross_audit
 from folio.facts import decisions
 from folio.reading import evidence
@@ -94,14 +95,24 @@ def _doc_richness(doc):
     return (edited_cnt, len(items), key_cnt, -verify_cnt, txt_len, doc.get("id", ""))
 
 
+def _is_duplicate_photo_audit(a):
+    if not isinstance(a, dict):
+        return False
+    rid = str(a.get("rule_id") or "").strip()
+    if rid:
+        return rid == "duplicate_photo"
+    topic = str(a.get("topic") or "").strip()
+    return topic.startswith("疑似重复")
+
+
 def _detect_duplicate_exclusions(case, *, _audits=None):
     """基于 evidence.audit 中的“疑似重复”线索，自动挑出更完整件，返回 {dup_doc_id: reason}。"""
-    docs_by_id = {d["id"]: d for d in case.get("docs") or []}
+    ref_idx = doc_refs.build_index(case)
+    docs_by_id = ref_idx.docs_by_id
     dup_map = {}
     audits = _audits if _audits is not None else evidence.audit(case)
     for a in audits:
-        topic = a.get("topic") or ""
-        if "重复" not in topic:
+        if not _is_duplicate_photo_audit(a):
             continue
         dids = []
         for tg in a.get("targets") or []:
@@ -113,9 +124,10 @@ def _detect_duplicate_exclusions(case, *, _audits=None):
         # 保留信息最完整的一张，其余标为疑似重复建议剔除（用户可随时恢复）
         ranked = sorted(dids, key=lambda x: _doc_richness(docs_by_id[x]), reverse=True)
         keeper = ranked[0]
+        keeper_book = ref_idx.doc_label(docs_by_id[keeper], book=True)
         for dup_id in ranked[1:]:
             if dup_id not in dup_map:
-                dup_map[dup_id] = f"疑似与 {keeper}（{docs_by_id[keeper].get('title') or keeper}）重复拍摄，默认移出对外目录（可一键恢复）"
+                dup_map[dup_id] = f"疑似与{keeper_book}重复拍摄，默认移出对外目录（可一键恢复）"
     return dup_map
 
 
@@ -655,40 +667,46 @@ def _clip_at_sentence(text, limit=180):
     return head.rstrip("，,；; ") + "…"
 
 
-def _client_question_for_conflict(t, docs_by_id=None):
+def _client_question_for_conflict(t, docs_by_id=None, ref_idx=None):
     """将内部核查冲突翻译为委托人可读、完整自然的补证/核实问句（零系统编号、零内部诊断黑话、不断句）。"""
     kind = t.get("kind") or ""
+    rule_id = str(t.get("rule_id") or "").strip()
     topic = str(t.get("topic") or "分歧事项").strip()
     raw_text = str(t.get("text") or "").strip()
     targets = t.get("targets") or []
     primary_doc = targets[0].get("doc") if targets and isinstance(targets[0], dict) else ""
-    doc_book = _doc_title_book(docs_by_id, primary_doc) if primary_doc else "相关材料"
 
-    if topic.startswith("薪资标准差异"):
+    def _book(did):
+        if ref_idx is not None:
+            return ref_idx.doc_label(did, client_safe=True, book=True)
+        return _doc_title_book(docs_by_id, did)
+
+    doc_book = _book(primary_doc) if primary_doc else "相关材料"
+
+    if rule_id == "salary_standard_delta" or topic.startswith("薪资标准差异"):
         clean_desc = _replace_doc_codes(raw_text, docs_by_id)
-        # 取第一句差异事实，补上清晰的委托人核实请求
         first_sent = clean_desc.split("。")[0].strip()
         if first_sent:
             return f"卷内不同材料记载的薪资标准不一致（{first_sent}），请确认实际约定的薪酬标准与发放情况，并尽量提供近 12 个月银行工资流水、个税或社保明细及相关签收凭证。"
         return "卷内不同材料记载的薪资标准存在差异，请确认实际约定的薪酬标准与发放情况，并尽量提供近 12 个月银行工资流水及相关签收凭证。"
 
-    if topic.startswith("证件号"):
+    if rule_id == "id_ocr_anomaly" or topic.startswith("证件号"):
         m_id = re.search(r"\b(E\d+)\b", topic)
-        book = _doc_title_book(docs_by_id, m_id.group(1)) if m_id else doc_book
+        book = _book(primary_doc) if primary_doc else (_book(m_id.group(1)) if m_id else doc_book)
         return f"{book}中记载的身份证号码字迹较模糊、未能清晰辨认，请核对原件上的证件号码是否准确；如方便，请补拍该页清晰整页照片。"
 
-    if topic.startswith("同期沟通记录线索"):
+    if rule_id == "period_chat_overlap" or topic.startswith("同期沟通记录线索"):
         m_doc = re.search(r"\b(E\d+)\b", topic)
-        book = _doc_title_book(docs_by_id, m_doc.group(1)) if m_doc else doc_book
+        book = _book(primary_doc) if primary_doc else (_book(m_doc.group(1)) if m_doc else doc_book)
         m_per = re.search(r"涉及期间\s*([0-9\-年月日至\s]+?)(?:，|,)", raw_text)
         m_cnt = re.search(r"共有\s*(\d+)\s*份", raw_text)
         per_str = m_per.group(1).strip() if m_per else "争议"
         cnt_str = f"共有 {m_cnt.group(1)} 份" if m_cnt else "有多份"
         return f"{book}涉及 {per_str} 期间的履职或考勤情况，您提供的微信或短信截图中{cnt_str}落在该时间段内。请逐一确认这些沟通记录对应的工作事项及请假报备情况，并妥善保留手机原始载体。"
 
-    if topic.startswith("多页异构材料"):
+    if rule_id == "multipage_heterogeneous" or topic.startswith("多页异构材料"):
         m_doc = re.search(r"\b(E\d+)\b", topic)
-        book = _doc_title_book(docs_by_id, m_doc.group(1)) if m_doc else doc_book
+        book = _book(primary_doc) if primary_doc else (_book(m_doc.group(1)) if m_doc else doc_book)
         has_courier = "快递底单" in raw_text
         has_table = "明细统计表" in raw_text
         if has_courier and has_table:
@@ -713,15 +731,32 @@ def _client_question_for_conflict(t, docs_by_id=None):
 
 
 AUDIT_DISPOSITION_ACTIONS = ("verified", "to_gap", "keep_divergence", "defer", "revert")
+_AUDIT_NOTICE_RULE_IDS = {"company_name_match", "bank_inflow_summary", "photo_contract_group"}
+_AUDIT_IDENTITY_RULE_IDS = {"patient_name_check", "id_ocr_anomaly"}
 _AUDIT_NOTICE_PREFIXES = ("企业名称相符", "入账核对", "多页拍照合同归组建议")
+_AUDIT_STRIP_SUFFIX_PREFIXES = ("多页异构材料", "证件号 OCR 异常待核", "同期沟通记录线索", "多页拍照合同归组建议")
 _IDENTITY_ANOMALY_RE = re.compile(r"姓名待核|姓名.{0,6}(差异|不一致)|证件号|身份证|身份差异|户名.{0,6}(差异|不一致)")
 
 
-def _classify_audit_kind(topic):
+def _classify_audit_kind(topic, rule_id=""):
+    rid = str(rule_id or "").strip()
+    if rid in _AUDIT_NOTICE_RULE_IDS:
+        return "notice"
     t = str(topic or "").strip()
     if any(t == p or t.startswith(p) for p in _AUDIT_NOTICE_PREFIXES):
         return "notice"
     return "reminder"
+
+
+def _canonical_topic_base(a):
+    tb = str(a.get("topic_base") or "").strip()
+    if tb:
+        return tb
+    topic = str(a.get("topic") or "").strip()
+    for pref in _AUDIT_STRIP_SUFFIX_PREFIXES:
+        if topic == pref or topic.startswith(pref + " ·") or topic.startswith(pref + "·"):
+            return pref
+    return re.sub(r"\s*·\s*E\d+(?:[–\-]E\d+)?\b", "", topic).strip() or topic
 
 
 def _audit_target_loc_and_live(case, tg, docs_by_id, src_by_id):
@@ -788,11 +823,11 @@ def _audit_target_loc_and_live(case, tg, docs_by_id, src_by_id):
 
 
 def _audit_id_and_fingerprint(case, a, docs_by_id, src_by_id):
-    """基于来源页映射、span/文本内容与核查依据生成稳定 audit_id 与 16 位内容指纹（不依赖数组下标）。"""
+    """基于来源页映射、规则身份与底层原文依据生成稳定 audit_id、v2 解耦指纹与 v1 兼容指纹。"""
     topic = str(a.get("topic") or "").strip()
     text = str(a.get("text") or "").strip()
-    # 归一化 topic 去除易变的 E01 材料编号后缀（依赖真实 source_ref 锚点定位）
-    topic_base = re.sub(r"\s*·\s*E\d+(?:[–\-]E\d+)?\b", "", topic).strip() or topic
+    rule_id = str(a.get("rule_id") or "").strip()
+    topic_base = _canonical_topic_base(a)
     anchors = []
     legacy_anchors = []
     live_entries = []
@@ -807,17 +842,36 @@ def _audit_id_and_fingerprint(case, a, docs_by_id, src_by_id):
     live_entries.sort(key=lambda x: (x["loc"], tuple(x["sids"])))
     id_seed = f"{topic_base}|{','.join(anchors_sorted)}"
     audit_id = "AUD-" + hashlib.sha256(id_seed.encode("utf-8")).hexdigest()[:12]
-    # 兼容旧版 10 位 sha1 ID 以便承接既有 gap_checks
-    old_sha1 = hashlib.sha1(f"{topic}|{','.join(sorted(set(legacy_anchors)))}".encode("utf-8")).hexdigest()[:10]
-    fp_payload = dict(
-        topic=re.sub(r"\s+", "", topic),
-        text=re.sub(r"\s+", "", text),
+
+    leg = a.get("legacy_v1") if isinstance(a.get("legacy_v1"), dict) else {}
+    leg_topic = str(leg.get("topic") or topic).strip()
+    leg_text = str(leg.get("text") or text).strip()
+    old_sha1 = hashlib.sha1(f"{leg_topic}|{','.join(sorted(set(legacy_anchors)))}".encode("utf-8")).hexdigest()[:10]
+
+    # v2 指纹：彻底与易变材料标题/编号脱耦，只绑规则身份 + 语义依据 + 不可变物理源页实时原文
+    fp_v2_payload = dict(
+        v=2,
+        rule_id=rule_id or topic_base,
+        topic_base=re.sub(r"\s+", "", topic_base),
+        semantic_basis=a.get("semantic_basis") if isinstance(a.get("semantic_basis"), dict) else None,
         targets=live_entries,
     )
-    fp = hashlib.sha256(
-        json.dumps(fp_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if fp_v2_payload["semantic_basis"] is None:
+        fp_v2_payload["text_fallback"] = re.sub(r"\s+", "", text)
+    fp_v2 = hashlib.sha256(
+        json.dumps(fp_v2_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
-    return audit_id, f"AUD-{old_sha1}", fp
+
+    # v1 兼容指纹：严格复现旧算法，仅用于校验存量未升级记录，绝不宽松放过原文修改
+    fp_v1_payload = dict(
+        topic=re.sub(r"\s+", "", leg_topic),
+        text=re.sub(r"\s+", "", leg_text),
+        targets=live_entries,
+    )
+    fp_v1 = hashlib.sha256(
+        json.dumps(fp_v1_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return audit_id, f"AUD-{old_sha1}", fp_v2, fp_v1
 
 
 def _audit_gap_key(audit_id):
@@ -856,7 +910,8 @@ def _gap_status_from_check(st):
 def reconcile_audit_checks(case, *, audits=None, seen_topics=None):
     """将规则型跨材料提醒与持久化 audit_dispositions 对齐，计算稳定指纹与原文变更重开状态。"""
     raw_audits = audits if audits is not None else evidence.audit(case)
-    docs_by_id = {d["id"]: d for d in (case.get("docs") or [])}
+    ref_idx = doc_refs.build_index(case)
+    docs_by_id = ref_idx.docs_by_id
     src_by_id = {s["id"]: s for s in (case.get("sources") or []) if isinstance(s, dict) and s.get("id")}
     stored = case.get("audit_dispositions") if isinstance(case.get("audit_dispositions"), dict) else {}
     skip_topics = set(seen_topics or ())
@@ -865,21 +920,23 @@ def reconcile_audit_checks(case, *, audits=None, seen_topics=None):
 
     for idx, a in enumerate(raw_audits, 1):
         topic = str(a.get("topic") or "").strip()
+        rule_id = str(a.get("rule_id") or "").strip()
         if a.get("source") == "case_facts" or topic in skip_topics:
             continue
-        if topic.startswith("聊天陈述 ·"):
+        if rule_id == "chat_claim" or topic.startswith("聊天陈述 ·"):
             continue
-        audit_id, old_sha1_id, fp = _audit_id_and_fingerprint(case, a, docs_by_id, src_by_id)
+        audit_id, old_sha1_id, fp_v2, fp_v1 = _audit_id_and_fingerprint(case, a, docs_by_id, src_by_id)
         if audit_id in seen_ids:
             continue
         seen_ids.add(audit_id)
         legacy_idx_id = f"AUD-{idx:02d}"
-        audit_kind = _classify_audit_kind(topic)
+        audit_kind = _classify_audit_kind(topic, rule_id=rule_id)
         is_conflict = audit_kind != "notice"
 
-        saved = stored.get(audit_id)
-        if not isinstance(saved, dict):
-            saved = stored.get(old_sha1_id) if isinstance(stored.get(old_sha1_id), dict) else None
+        # 严格优先检查新键（含 reverted 状态，绝不因回退旧键复活已撤销处置）
+        saved = stored.get(audit_id) if isinstance(stored.get(audit_id), dict) else None
+        if saved is None and isinstance(stored.get(old_sha1_id), dict):
+            saved = stored.get(old_sha1_id)
 
         state = "pending"
         stale = False
@@ -894,7 +951,10 @@ def reconcile_audit_checks(case, *, audits=None, seen_topics=None):
 
         if isinstance(saved, dict) and saved.get("status") not in (None, "", "reverted"):
             saved_status = str(saved.get("status") or "")
-            if saved.get("fingerprint") == fp:
+            saved_fp = str(saved.get("fingerprint") or "")
+            fp_ver = int(saved.get("fp_version") or 1)
+            fp_matched = (saved_fp == fp_v2) if fp_ver >= 2 else (saved_fp == fp_v1 or saved_fp == fp_v2)
+            if fp_matched:
                 state = saved_status
                 reason = str(saved.get("reason") or "")
                 actor = str(saved.get("actor") or "律师")
@@ -921,19 +981,24 @@ def reconcile_audit_checks(case, *, audits=None, seen_topics=None):
             or (is_conflict and state in ("pending", "deferred"))
         )
 
+        projected_targets = doc_refs.project_targets(ref_idx, a.get("targets") or [])
+        is_id_anom = (rule_id in _AUDIT_IDENTITY_RULE_IDS) or bool(_IDENTITY_ANOMALY_RE.search(topic))
+
         out.append(
             dict(
                 id=audit_id,
+                rule_id=rule_id,
                 legacy_id=legacy_idx_id,
                 legacy_sha1_id=old_sha1_id,
                 source="audit",
                 kind=a.get("kind") or "audit",
                 audit_kind=audit_kind,
                 is_conflict=is_conflict or stale,
-                is_identity_anomaly=bool(_IDENTITY_ANOMALY_RE.search(topic)),
+                is_identity_anomaly=is_id_anom,
                 topic=topic or f"核查线索 {idx}",
                 text=a.get("text") or "",
-                fingerprint=fp,
+                fingerprint=fp_v2,
+                fp_version=2,
                 state=state,
                 stale=stale,
                 stale_reason=stale_reason,
@@ -946,7 +1011,7 @@ def reconcile_audit_checks(case, *, audits=None, seen_topics=None):
                 prior_disposition=prior_disposition,
                 is_unhandled=is_unhandled,
                 chosen_label="",
-                targets=a.get("targets") or [],
+                targets=projected_targets,
             )
         )
     return out
@@ -1048,6 +1113,7 @@ def apply_audit_disposition(case, body):
 
     record = dict(
         audit_id=canon_id,
+        rule_id=target.get("rule_id") or "",
         topic=target["topic"],
         audit_kind=target["audit_kind"],
         status=new_status,
@@ -1055,6 +1121,7 @@ def apply_audit_disposition(case, body):
         actor=actor,
         at=now,
         fingerprint=target["fingerprint"],
+        fp_version=2,
         linked_gap_key=linked_gap_key,
         case_version=int(case.get("version") or 1),
     )
@@ -1285,13 +1352,14 @@ def build_internal_brief(case, *, _ev=None, _dv=None, _audits=None):
 
     for cg in custom_gaps:
         if isinstance(cg, dict) and str(cg.get("question") or "").strip():
+            proj_tgs = doc_refs.project_targets(case, list(cg.get("targets") or []))
             _add_q(
                 str(cg.get("key") or f"Q-CUSTOM-{len(client_questions) + 1}"),
                 str(cg.get("priority") or "normal"),
                 str(cg.get("category") or "律师补问"),
                 str(cg["question"]).strip(),
                 str(cg.get("why") or "律师手动添加的核实事项"),
-                list(cg.get("targets") or []),
+                proj_tgs,
                 custom=True,
             )
 
@@ -1587,14 +1655,14 @@ def export_internal_docx(case, *, _base=None):
     else:
         for di in m["doc_issues"]:
             doc.add_paragraph(
-                f"• [{di['doc']} 第{di['page'] + 1}页] {di['doc_title']} · {di['title']}：{di['text'][:80]}（{di['reason']}）"
+                f"• [《{di['doc_title']}》第{di['page'] + 1}页] {di['title']}：{di['text'][:80]}（{di['reason']}）"
             )
 
     if m["excluded_docs"]:
         doc.add_heading("五、未纳入对外证据目录的材料记录（含疑似重复照片）", level=2)
         for ex in m["excluded_docs"]:
             doc.add_paragraph(
-                f"• {ex['doc_id']} · {ex['title']}（{ex['pages']} 页）" + (f" — {ex['reason']}" if ex.get("reason") else "")
+                f"• {ex['title']}（{ex['pages']} 页）" + (f" — {ex['reason']}" if ex.get("reason") else "")
             )
 
     return core.save_docx_bytes(doc)
@@ -1835,19 +1903,26 @@ def apply_deliverable_op(case, body):
         gaps = case.setdefault("custom_gaps", [])
         matter_key = str(body.get("matter_key") or "").strip()[:48]
         raw_targets = body.get("targets") if isinstance(body.get("targets"), list) else []
+        ref_idx = doc_refs.build_index(case)
         clean_targets = []
-        for tg in raw_targets[:8]:
+        for tg in raw_targets[:32]:
             if isinstance(tg, dict) and tg.get("doc"):
-                clean_targets.append(
-                    dict(
-                        doc=str(tg.get("doc")),
-                        title=str(tg.get("title") or tg.get("doc"))[:80],
-                        page=int(tg.get("page") or 0),
-                        item=str(tg.get("item") or ""),
-                        sids=list(tg.get("sids") or []),
-                        regions=list(tg.get("regions") or []),
-                    )
+                d_obj = ref_idx.docs_by_id.get(str(tg.get("doc")))
+                pg_i = int(tg.get("page") or 0)
+                src = tg.get("src") or (doc_refs.page_src_ref(d_obj, pg_i) if d_obj else None)
+                entry = dict(
+                    doc=str(tg.get("doc")),
+                    title=(ref_idx.doc_label(d_obj) if d_obj else str(tg.get("title") or "相关材料"))[:80],
+                    page=pg_i,
+                    item=str(tg.get("item") or ""),
+                    sids=list(tg.get("sids") or []),
+                    regions=list(tg.get("regions") or []),
                 )
+                if src:
+                    entry["src"] = src
+                if tg.get("role"):
+                    entry["role"] = str(tg.get("role"))[:40]
+                clean_targets.append(entry)
         why_txt = str(body.get("why") or "律师手动添加的补证核实问题").strip()[:240]
         # 按 matter_key 合并同一事项给委托人的补证问题，内部完整保留每一处来源与内部理由
         if matter_key:
@@ -1870,9 +1945,12 @@ def apply_deliverable_op(case, body):
                 existing["why_sources"] = existing_why_list
                 existing["why"] = "；".join(existing_why_list)[:480]
                 cur_tgs = list(existing.get("targets") or [])
-                seen_tg = {(t.get("doc"), int(t.get("page") or 0), t.get("item") or "") for t in cur_tgs}
+                seen_tg = {
+                    (t.get("doc"), int(t.get("page") or 0), t.get("item") or "", tuple(t.get("sids") or ()))
+                    for t in cur_tgs
+                }
                 for nt in clean_targets:
-                    sig = (nt["doc"], nt["page"], nt["item"])
+                    sig = (nt["doc"], nt["page"], nt["item"], tuple(nt.get("sids") or ()))
                     if sig not in seen_tg:
                         cur_tgs.append(nt)
                         seen_tg.add(sig)

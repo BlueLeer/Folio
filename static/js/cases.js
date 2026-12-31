@@ -413,10 +413,71 @@ Object.assign(actions, {
   },
   setbrief: async () => {
     const values = caseFields()
-    busy('正在更新重点')
+    const briefChanged = (values.brief || '') !== (S.c?.brief || '')
+    busy(briefChanged ? '正在按新案情重筛重点摘录…' : '正在保存案情与案由设置…')
     try {
-      await save('brief', values)
-      toast('已更新重点事实')
+      const prevWs = S.workspace
+      await save('brief', values, () => {
+        draw(true)
+      })
+      const sum = S.c?.brief_update_summary
+      if (prevWs === 'issues' && actions.issues) {
+        await actions.issues()
+      }
+      if (!sum) {
+        toast('已保存案情与案由设置')
+        return
+      }
+      const prof = S.c?.cause_profile || {}
+      const tplLabel =
+        prof.issue_template === 'labor_termination' || String(prof.cause_subtype || '').includes('解除')
+          ? '劳动争议 · 劳动合同解除专项核验'
+          : prof.sales_draft_allowed
+            ? '买卖合同纠纷（含起诉状初稿）'
+            : '全案由通用争点核验'
+      const metaHtml = sum.meta_changes?.length
+        ? `<ul class="brief-sum-list">${sum.meta_changes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`
+        : '<p class="muted">案名、案由与案情介绍内容均未发生变化。</p>'
+      let rankHtml = ''
+      if (sum.reranked) {
+        if (sum.docs_changed?.length) {
+          const rows = sum.docs_changed
+            .slice(0, 8)
+            .map((dc) => {
+              const parts = [
+                dc.added?.length ? `新增重点：${dc.added.join('、')}` : '',
+                dc.removed?.length ? `移至其余：${dc.removed.join('、')}` : '',
+              ]
+                .filter(Boolean)
+                .join('；')
+              return `<li>${btn('jumpdoc:' + dc.id, esc(dc.title), 'anchor tiny')} <small>${esc(parts)}</small></li>`
+            })
+            .join('')
+          rankHtml = `<p><strong>重点摘录已重筛（${esc(sum.rank_mode)}）</strong>：共扫描 ${sum.docs_scanned} 份有效材料，<b>${sum.docs_changed.length}</b> 份有变化（新增 ${sum.added_count} 条重点、移出 ${sum.removed_count} 条${sum.protected_count ? `；已保护 ${sum.protected_count} 条手动置顶/修订` : ''}）。</p><ul class="brief-sum-docs">${rows}</ul>`
+        } else {
+          rankHtml = `<p><strong>重点摘录已复核（${esc(sum.rank_mode)}）</strong>：扫描 ${sum.docs_scanned} 份有效材料，重点摘录与此前一致（未增减${sum.protected_count ? `，已保护 ${sum.protected_count} 条手动置顶/修订` : ''}）。</p>`
+        }
+      } else {
+        rankHtml = `<p><strong>重点摘录未重跑</strong>：本次未修改「案情介绍」正文，已跳过耗时的重点重排，保留原有重点摘录。</p>`
+      }
+      const extraNotes = [
+        `当前启用争点模板：<b>${esc(tplLabel)}</b>（切到「争点」页即可按新口径核验）。`,
+        sum.has_chat_docs ? '聊天记录会话梳理未自动重跑；如需按新案情重理聊天，请点「管理 → 重新整理案卷 → 完整整理」。' : '',
+        S.c?.deliverables?.export_status?.any_stale ? '部分既有导出文件已标为过期，出稿前建议重新导出。' : '',
+      ]
+        .filter(Boolean)
+        .map((x) => `<li>${x}</li>`)
+        .join('')
+      dialog(
+        '已更新案情与案由设置',
+        `<div class="brief-sum-box">
+          <h4>1. 本次变更内容</h4>${metaHtml}
+          <h4>2. 对卷内重点的影响</h4>${rankHtml}
+          <h4>3. 联动生效与提示</h4><ul class="brief-sum-list">${extraNotes}</ul>
+        </div>`,
+        btn('issues', '前往「争点」查看', 'outline') + btn('close', '知道了', 'solid'),
+        'brief_summary',
+      )
     } catch (e) {
       close()
       throw e

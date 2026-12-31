@@ -6,6 +6,7 @@ import { askPrompt, close, dialog, toast } from './ui.js'
 import { api, triggerExportDownload } from './api.js'
 import { draw, ensureWorkspaceShell, select, showWorkspace } from './viewer.js'
 import { renderExportBannerFor, renderMatrixView, renderTimelineView, renderTopBar } from './facts.js'
+import { navigateToTarget } from './pending_drawer.js'
 
 let issueReqSeq = 0
 
@@ -67,7 +68,7 @@ export function renderIssuePreviewHtml() {
       .map((v, i) => {
         const refIdx = regIssueRef(v.source_ref)
         return `<div class="dedup-card">
-          <div class="line"><strong>凭证 ${i + 1} · ${esc(v.doc_title)}</strong><span class="pill">${esc(v.doc)} P${v.page + 1}</span></div>
+          <div class="line"><strong>凭证 ${i + 1} · ${esc(v.doc_title)}</strong><span class="pill">第 ${v.page + 1} 页</span></div>
           <dl class="dedup-kv">
             <dt>金额</dt><dd><b>${esc(v.amount_yuan)} 元</b></dd>
             <dt>日期</dt><dd>${esc(v.occurred_at || '未载明')}</dd>
@@ -740,11 +741,24 @@ Object.assign(actions, {
     if (encRowId) matchedRow = ranked.find(({ row }) => row.row_id === decodeURIComponent(encRowId))?.row
     else matchedRow ||= ranked[0]?.row
     if (!matchedRow) {
-      // 争点表中无直接关联行：绝不打开无关总表，直接回到来源原图
-      const tg0 = cf.targets?.[0]
-      if (tg0 && tg0.doc) {
-        actions.pdjump(tg0.doc, String(tg0.page || 0), tg0.item || '', tg0.sids?.[0] || '')
-        toast('争点表中暂无直接关联行，已为您定位到原文出处')
+      // 争点表中无直接关联行：绝不打开无关总表，直接回到来源原图并保留完整多目标切换条
+      const tgs = cf.targets || []
+      if (tgs.length) {
+        if (tgs.length >= 2) {
+          S.pendingNav = {
+            caseId: S.c.id,
+            cardKey: `${listKind}:${cf.id || rawIdx}`,
+            topic: cf.topic || '',
+            targets: tgs,
+            activeIdx: 0,
+          }
+        }
+        navigateToTarget(tgs[0], { closeModal: true })
+        toast(
+          tgs.length >= 2
+            ? `争点表中暂无直接关联行，已定位到第 1/${tgs.length} 处原件（可在顶部切换其余出处）`
+            : '争点表中暂无直接关联行，已为您定位到原文出处',
+        )
       } else {
         toast('争点表中暂无直接关联行或原文出处')
       }

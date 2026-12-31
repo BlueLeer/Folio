@@ -25,6 +25,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from folio.core import doc_refs
 from folio.facts import decisions
 
 SCHEMA_VERSION = "coverage-actions/1"
@@ -299,20 +300,25 @@ def build_coverage_ledger(
                 return
             heuristic_per_doc[doc_id] = cur_cnt + 1
         seen_exc_keys.add(key)
+        d_obj = docs_by_id.get(doc_id)
+        pg_i = int(page or 0)
+        src_ref = doc_refs.page_src_ref(d_obj, pg_i) if d_obj else None
         item = dict(
             key=key,
             kind=kind,
             source_layer=layer,
             priority=priority,
             doc=doc_id,
-            doc_title=(docs_by_id.get(doc_id) or {}).get("title") or doc_id,
-            page=int(page or 0),
+            doc_title=(d_obj or {}).get("title") or doc_id,
+            page=pg_i,
             sid=sid,
             box=list(box) if box else [],
             title=title,
             detail=detail,
             content_rev=content_rev,
         )
+        if src_ref:
+            item["src"] = src_ref
         if extra:
             item.update(extra)
         raw_exceptions.append(item)
@@ -378,6 +384,8 @@ def build_coverage_ledger(
                 if _is_low_conf_span(s):
                     pg_has_low_conf = True
 
+            pg_src = doc_refs.page_src_ref(d, pg)
+            rev_loc = {"src": pg_src} if pg_src else {"did": did, "pg": pg}
             if pr_status in ("failed", "blank") or (not pg_spans and not str(pg_text or "").strip()):
                 readability = "unreadable"
                 _push_exc(
@@ -388,7 +396,7 @@ def build_coverage_ledger(
                     pg,
                     f"《{d.get('title') or did}》第 {pg + 1} 页未识出有效文字或清晰度不足",
                     pr.get("reason") or "页面空白、扫描过暗或 OCR 识别失败，请直接对照原件核查。",
-                    content_rev=_short_hash({"did": did, "pg": pg, "status": pr_status, "span_cnt": len(pg_spans), "text": pg_text}),
+                    content_rev=_short_hash({**rev_loc, "status": pr_status, "span_cnt": len(pg_spans), "text": pg_text}),
                 )
             elif pr_status == "low_quality":
                 readability = "partial"
@@ -400,7 +408,7 @@ def build_coverage_ledger(
                     pg,
                     f"《{d.get('title') or did}》第 {pg + 1} 页清晰度偏低",
                     pr.get("reason") or "页面质量偏低，存在漏识风险，请展开原图核查。",
-                    content_rev=_short_hash({"did": did, "pg": pg, "status": pr_status, "span_cnt": len(pg_spans), "text": pg_text}),
+                    content_rev=_short_hash({**rev_loc, "status": pr_status, "span_cnt": len(pg_spans), "text": pg_text}),
                 )
             elif pg_blinds or pg_has_divergence or pg_has_low_conf:
                 readability = "partial"
@@ -578,11 +586,21 @@ def build_coverage_ledger(
                             extra=dict(span_text=stext),
                         )
 
-    # --- 叠加人工处置与版本失效（reviewed_rev 不匹配即 stale，绝不错误继承旧已核）---
+    # --- 叠加人工处置与版本失效（reviewed_rev 不匹配即 stale，绝不错误继承旧已核；支持按物理 src 跨拆并回配）---
+    by_src_action = {}
+    for act_val in saved_actions.values():
+        if isinstance(act_val, dict) and act_val.get("src") and act_val.get("kind") and act_val.get("reviewed_rev"):
+            sk = (str(act_val["kind"]), tuple(act_val["src"]), str(act_val.get("sid") or ""))
+            by_src_action[sk] = act_val
     active_exceptions = []
     resolved_exceptions = []
     for item in raw_exceptions:
         act = saved_actions.get(item["key"])
+        if act is None and item.get("src"):
+            sk = (str(item["kind"]), tuple(item["src"]), str(item.get("sid") or ""))
+            cand = by_src_action.get(sk)
+            if isinstance(cand, dict) and cand.get("reviewed_rev") == item["content_rev"]:
+                act = cand
         if isinstance(act, dict) and act.get("action") in ("confirm_irrelevant", "link_issue", "ocr_reviewed"):
             if act.get("reviewed_rev") == item["content_rev"]:
                 resolved_exceptions.append(
@@ -852,12 +870,16 @@ def apply_coverage_action(case, body, *, case_dir=None, actions_state=None):
     now = datetime.now().isoformat(timespec="seconds")
     record = dict(
         key=key,
+        kind=target.get("kind") or "",
+        sid=target.get("sid") or "",
         action=action,
         reviewed_rev=target["content_rev"],
         reason=reason,
         issue_id=issue_id,
         at=now,
     )
+    if target.get("src"):
+        record["src"] = list(target["src"])
     state.setdefault("actions", {})[key] = record
     state.setdefault("history", []).append(record)
     if case_dir:

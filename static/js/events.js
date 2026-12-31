@@ -34,6 +34,7 @@ export async function route() {
   S.orgChecksPlanId = ''
   S.undoAction = null
   S.returnContext = null
+  S.pendingNav = null
   S.pendingDrawerOpen = false
   S.showLedger = false
   S.outboundPreview = null
@@ -65,9 +66,28 @@ export async function route() {
   app.innerHTML = '<div class="create line"><i class="spin"></i>正在打开案卷…</div>'
   S.c = await api(id)
   const saved = !startAt ? loadResumePoint(id) : null
-  const resumeDoc = saved?.docId ? byId(saved.docId) : null
-  if (resumeDoc && !resumeDoc.ignored) {
-    select(resumeDoc, saved.page || 0, saved.tab || 0)
+  let resumeDoc = null
+  let resumePage = 0
+  if (saved?.src && Array.isArray(saved.src) && saved.src.length >= 2) {
+    for (const d of S.c.docs || []) {
+      if (d.ignored) continue
+      const pIdx = (d.refs || []).findIndex((r) => Array.isArray(r) && String(r[0]) === String(saved.src[0]) && Number(r[1]) === Number(saved.src[1]))
+      if (pIdx >= 0) {
+        resumeDoc = d
+        resumePage = pIdx
+        break
+      }
+    }
+  }
+  if (!resumeDoc && saved?.docId) {
+    const d = byId(saved.docId)
+    if (d && !d.ignored) {
+      resumeDoc = d
+      resumePage = Math.min(Math.max(0, Number(saved.page) || 0), Math.max(0, (d.pages || 1) - 1))
+    }
+  }
+  if (resumeDoc) {
+    select(resumeDoc, resumePage, saved.tab || 0)
   } else {
     select(byId(startAt) || ordered().find((x) => !done(x)) || ordered()[0] || S.c.docs[0])
   }

@@ -8,6 +8,7 @@ if _ROOT not in _sys.path:
     _sys.path.insert(0, _ROOT)
 
 import hashlib
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -124,6 +125,43 @@ def run(root):
     assert not case["errors"], case["errors"]
     assert original() == content and first()["text"][0].strip()
     assert first()["sha"] == hashlib.sha256(content).hexdigest()
+    # 更新案情与案由：仅改案由时不重跑重点筛选，改案情时返回明确更新摘要且不污染 case.json
+    res_cause_only = post(
+        f"{case['id']}/reading",
+        json={
+            "op": "brief",
+            "name": case["name"],
+            "brief": case["brief"],
+            "cause": "劳动争议",
+            "party_role": "劳动者",
+            "cause_subtype": "解除争议",
+            "issue_template": "labor_termination",
+            "cause_confirmed": True,
+        },
+    ).get_json()
+    case.update(res_cause_only)
+    s1 = res_cause_only["brief_update_summary"]
+    assert s1["reranked"] is False and s1["brief_changed"] is False
+    assert any("劳动争议" in x for x in s1["meta_changes"])
+    assert "_brief_update_summary" not in json.loads((root / case["id"] / "case.json").read_text(encoding="utf-8"))
+
+    res_brief_chg = post(
+        f"{case['id']}/reading",
+        json={
+            "op": "brief",
+            "name": case["name"],
+            "brief": "代理买方，重点关注交付日期与签收验收",
+            "cause": "买卖合同纠纷",
+            "party_role": "买方代理",
+            "cause_subtype": "",
+            "issue_template": "",
+            "cause_confirmed": True,
+        },
+    ).get_json()
+    case.update(res_brief_chg)
+    s2 = res_brief_chg["brief_update_summary"]
+    assert s2["reranked"] is True and s2["brief_changed"] is True
+    assert s2["docs_scanned"] >= 1
     # 删除案件：版本号不匹配应拒绝，匹配时彻底删除目录
     del_id = case["id"]
     bad_del = api.post(

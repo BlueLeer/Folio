@@ -209,6 +209,7 @@ def revise(cid):
             if int(saved_plan.get("case_version", -1)) != int(c.get("version", 0)):
                 raise ValueError("整理提案已过期（案卷已有新改动），请重新生成提案后再应用")
         reading.apply(c, body, store.get_pack(c), store.validate_amount)
+        brief_summary = c.pop("_brief_update_summary", None)
         if (
             body.get("op") in ("split", "merge", "recompose", "ocr", "meta", "ignore", "batch_move", "restore_categories", "apply_plan")
             and isinstance(c.get("case_facts"), dict)
@@ -217,5 +218,7 @@ def revise(cid):
             case_facts.rebind_case_facts(c)
         c["version"] += 1
         result = store.view(c)
+        if brief_summary is not None:
+            result["brief_update_summary"] = brief_summary
         store.save(c)
         return result

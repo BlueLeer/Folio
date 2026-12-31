@@ -12,6 +12,7 @@ from collections import Counter
 from functools import lru_cache
 
 from folio.core.config import vision_binary
+from folio.core import doc_refs
 from folio.ai import runner as ai_runner
 from folio.ingest import scanner as ingest
 from folio.ingest import layout
@@ -1219,9 +1220,21 @@ def organize(c, d, body):
             doc_obj["profiles"] = {k: v for k, v in orig_profiles.items() if k in ref_keys}
             _refresh_doc_profile_after_split(doc_obj)
             doc_obj["removed_items"] = list(orig_removed) if doc_obj is d else []
+            doc_ref_set = {
+                (str(r[0]), int(r[1]))
+                for r in (doc_obj.get("refs") or [])
+                if isinstance(r, (list, tuple)) and len(r) >= 2
+            }
             doc_obj["removed_records"] = [
-                dict(r) for r in (d.get("removed_records") or [])
-            ] if doc_obj is d else []
+                dict(r)
+                for r in (d.get("removed_records") or [])
+                if (
+                    isinstance(r.get("source_anchor"), dict)
+                    and (str(r["source_anchor"].get("source_instance") or ""), int(r["source_anchor"].get("source_page") or -1))
+                    in doc_ref_set
+                )
+                or (not isinstance(r.get("source_anchor"), dict) and doc_obj is d)
+            ]
             doc_obj["kind"] = ingest.extract_records(doc_obj["spans"])["kind"]
             doc_obj["title"] = g["title"]
             raw_cat = g["category"]
@@ -1324,6 +1337,22 @@ def organize(c, d, body):
         for doc in (d, other):
             _refresh_doc_profile_after_split(doc)
             doc.pop("page_roles", None)
+            doc_ref_set = {
+                (str(r[0]), int(r[1]))
+                for r in (doc.get("refs") or [])
+                if isinstance(r, (list, tuple)) and len(r) >= 2
+            }
+            if doc.get("removed_records"):
+                doc["removed_records"] = [
+                    dict(r)
+                    for r in (doc.get("removed_records") or [])
+                    if (
+                        isinstance(r.get("source_anchor"), dict)
+                        and (str(r["source_anchor"].get("source_instance") or ""), int(r["source_anchor"].get("source_page") or -1))
+                        in doc_ref_set
+                    )
+                    or (not isinstance(r.get("source_anchor"), dict) and doc is d)
+                ]
         _propagate_split_deliverable_state(c, d["id"], other["id"])
         touched = [d, other]
         had_excluded_merged = False
@@ -1430,10 +1459,13 @@ def organize(c, d, body):
         target.pop("ignored_at", None)
         target.pop("page_roles", None)
         had_excluded_merged = _remap_deliverable_merged_ids(c, target["id"], merged_ids)
+        doc_refs.rebind_persisted_refs(c, merged_id_map={mid: target["id"] for mid in merged_ids})
         c.pop("doc_groups", None)
         touched = [target]
 
     _rebind_chat_claims(c)
+    if op != "merge":
+        doc_refs.rebind_persisted_refs(c)
     for doc in touched:
         for i, pr in enumerate(doc["page_records"]):
             pr["page"] = i
@@ -1486,7 +1518,23 @@ def apply(c, body, pack, amount_validator):
     op = body.get("op")
     c["updated_at"] = datetime.now().strftime("%m-%d %H:%M")
     if op == "brief":
-        c.update(name=bounded(body.get("name"), 180, True), brief=bounded(body.get("brief"), 5000, True))
+        old_name = str(c.get("name") or "")
+        old_brief = str(c.get("brief") or "")
+        old_cause = str(c.get("cause") or "")
+        old_role = str(c.get("party_role") or "")
+        old_subtype = str(c.get("cause_subtype") or "")
+        old_template = str(c.get("issue_template") or "")
+        old_confirmed = bool(c.get("cause_confirmed"))
+
+        active_docs = [d for d in c.get("docs") or [] if not d.get("ignored")]
+        before_keys = {
+            d["id"]: {it["id"]: (bool(it.get("key")), str(it.get("title") or ""), bool(it.get("pinned") or it.get("edited"))) for it in (d.get("items") or [])}
+            for d in active_docs
+        }
+
+        new_name = bounded(body.get("name"), 180, True)
+        new_brief = bounded(body.get("brief"), 5000, True)
+        c.update(name=new_name, brief=new_brief)
         if "cause" in body:
             c["cause"] = bounded(body.get("cause"), 80, True)
         if "party_role" in body:
@@ -1497,7 +1545,72 @@ def apply(c, body, pack, amount_validator):
             c["issue_template"] = bounded(body.get("issue_template"), 40, True)
         if "cause_confirmed" in body:
             c["cause_confirmed"] = bool(body.get("cause_confirmed"))
-        rank(c, c["docs"], True)
+
+        meta_changes = []
+        if new_name != old_name:
+            meta_changes.append(f"案件名称：{old_name or '未命名'} → {new_name or '自动命名'}")
+        if str(c.get("cause") or "") != old_cause:
+            meta_changes.append(f"案由：{old_cause or '未填'} → {c.get('cause') or '未填'}")
+        if str(c.get("party_role") or "") != old_role:
+            meta_changes.append(f"代理方：{old_role or '未填'} → {c.get('party_role') or '未填'}")
+        if str(c.get("cause_subtype") or "") != old_subtype:
+            meta_changes.append(f"争议子类型：{old_subtype or '未填'} → {c.get('cause_subtype') or '未填'}")
+        if bool(c.get("cause_confirmed")) != old_confirmed:
+            meta_changes.append("已确认案由与核验模板" if c.get("cause_confirmed") else "已取消案由确认")
+        brief_changed = new_brief != old_brief
+        if brief_changed:
+            meta_changes.append("案情介绍：已更新")
+
+        # 仅在案情介绍实质变化时才重跑全卷重点筛选（避免只改案由/名称时长时间卡顿，且跳过已忽略材料）
+        reranked = False
+        rank_mode = ""
+        if brief_changed and active_docs:
+            rank(c, active_docs, True)
+            reranked = True
+            rank_mode = "本地 AI" if any(d.get("reader") == "qwen" for d in active_docs) else "规则"
+
+        docs_changed = []
+        added_count = 0
+        removed_count = 0
+        protected_count = 0
+        for d in active_docs:
+            prev_map = before_keys.get(d["id"]) or {}
+            added, removed = [], []
+            for it in d.get("items") or []:
+                old_k, _, was_prot = prev_map.get(it["id"], (False, "", False))
+                new_k = bool(it.get("key"))
+                if was_prot or it.get("pinned") or it.get("edited"):
+                    protected_count += 1
+                if not old_k and new_k:
+                    added.append(str(it.get("title") or "摘录"))
+                elif old_k and not new_k:
+                    removed.append(str(it.get("title") or "摘录"))
+            if added or removed:
+                added_count += len(added)
+                removed_count += len(removed)
+                docs_changed.append(
+                    dict(
+                        id=d["id"],
+                        title=d.get("title") or d["id"],
+                        added=added[:5],
+                        removed=removed[:5],
+                    )
+                )
+
+        has_chat_docs = any(d.get("profile") == "chat" for d in active_docs)
+        c["_brief_update_summary"] = dict(
+            meta_changes=meta_changes,
+            brief_changed=brief_changed,
+            template_changed=str(c.get("issue_template") or "") != old_template or str(c.get("cause_subtype") or "") != old_subtype,
+            reranked=reranked,
+            rank_mode=rank_mode,
+            docs_scanned=len(active_docs),
+            docs_changed=docs_changed,
+            added_count=added_count,
+            removed_count=removed_count,
+            protected_count=protected_count,
+            has_chat_docs=has_chat_docs,
+        )
         return
     if op == "cause":
         c["cause"] = bounded(body.get("cause"), 80, True)
@@ -1682,61 +1795,80 @@ def apply(c, body, pack, amount_validator):
         entry = next((r for r in reviews if isinstance(r, dict) and r.get("review_id") == review_id), None)
         if not entry:
             raise ValueError("未找到对应的重整差异项")
-        doc_obj = next((x for x in c["docs"] if x["id"] == entry.get("doc")), None)
+        anc = entry.get("source_anchor") if isinstance(entry.get("source_anchor"), dict) else {}
+        probe = dict(
+            doc=entry.get("doc") or "",
+            page=entry.get("page", 0),
+            item=entry.get("item_id") or "",
+            sids=list(anc.get("sids") or []),
+            src=[anc["source_instance"], anc["source_page"]]
+            if anc.get("source_instance") and anc.get("source_page") is not None
+            else None,
+            title=entry.get("doc_title") or "",
+        )
+        res = doc_refs.resolve_target(c, probe)
+        doc_obj = (
+            next((x for x in c["docs"] if x["id"] == res["doc"]), None)
+            if res and res.get("status") in ("active", "ignored")
+            else None
+        )
+        resolved_pg = int(res["page"]) if (res and res.get("status") in ("active", "ignored")) else None
+        if action in ("apply_old", "keep_new", "restore_as_manual") and (doc_obj is None or resolved_pg is None):
+            raise ValueError("关联材料已合并或变动且无法唯一定位原件页，未执行恢复；请手动核对原图后点「已知晓」")
         if action == "apply_old" and doc_obj:
-            target_it = next((x for x in doc_obj.get("items", []) if x["id"] == entry.get("item_id")), None)
-            if target_it:
-                if entry.get("op_type") == "item_edit":
-                    if entry.get("old_title"):
-                        target_it["title"] = entry["old_title"]
-                    if entry.get("old_value") is not None:
-                        target_it["text"] = str(entry["old_value"])
-                    target_it["edited"] = True
-                elif entry.get("op_type") == "item_pin":
-                    target_it["key"] = bool(entry.get("old_key", True))
-                    target_it["pinned"] = True
-                elif entry.get("op_type") == "item_flag":
-                    target_it["status"] = "doubtful"
-                elif entry.get("op_type") == "item_remove":
-                    doc_obj["items"] = [x for x in doc_obj["items"] if x["id"] != target_it["id"]]
-                    doc_obj.setdefault("removed_records", []).append(
-                        dict(
-                            id=target_it["id"],
-                            title=target_it.get("title", ""),
-                            text=target_it.get("text", ""),
-                            code=target_it.get("code", ""),
-                            field_kind=item_field_kind(c, target_it),
-                            source_anchor=build_item_source_anchor(c, doc_obj, target_it),
-                            removed_at=stamp(),
-                        )
+            target_it = next((x for x in doc_obj.get("items", []) if x["id"] == (res.get("item") or entry.get("item_id"))), None)
+            if not target_it:
+                raise ValueError("未在当前材料中找到原摘录条目，未执行沿用旧值；请核对原图后手动处理或点「已知晓」")
+            if entry.get("op_type") == "item_edit":
+                if entry.get("old_title"):
+                    target_it["title"] = entry["old_title"]
+                if entry.get("old_value") is not None:
+                    target_it["text"] = str(entry["old_value"])
+                target_it["edited"] = True
+            elif entry.get("op_type") == "item_pin":
+                target_it["key"] = bool(entry.get("old_key", True))
+                target_it["pinned"] = True
+            elif entry.get("op_type") == "item_flag":
+                target_it["status"] = "doubtful"
+            elif entry.get("op_type") == "item_remove":
+                doc_obj["items"] = [x for x in doc_obj["items"] if x["id"] != target_it["id"]]
+                doc_obj.setdefault("removed_records", []).append(
+                    dict(
+                        id=target_it["id"],
+                        title=target_it.get("title", ""),
+                        text=target_it.get("text", ""),
+                        code=target_it.get("code", ""),
+                        field_kind=item_field_kind(c, target_it),
+                        source_anchor=build_item_source_anchor(c, doc_obj, target_it),
+                        removed_at=stamp(),
                     )
-                    if target_it.get("code"):
-                        doc_obj.setdefault("removed_items", []).append(target_it["id"])
-                    target_it = None
-                if target_it is not None:
-                    target_it.pop("recheck", None)
-                    target_it.pop("reorg_notice", None)
-                    target_it["source_anchor"] = build_item_source_anchor(c, doc_obj, target_it)
-                    if entry.get("op_type") == "item_confirm":
-                        target_it["status"] = "confirmed"
-                        target_it["human_verified"] = dict(
-                            status="source_verified",
-                            at=stamp(),
-                            actor="律师",
-                            content_fp=target_it["source_anchor"]["content_fp"],
-                            source_anchor=target_it["source_anchor"],
-                            doc_version=c.get("version", 1),
-                        )
+                )
+                if target_it.get("code"):
+                    doc_obj.setdefault("removed_items", []).append(target_it["id"])
+                target_it = None
+            if target_it is not None:
+                target_it.pop("recheck", None)
+                target_it.pop("reorg_notice", None)
+                target_it["source_anchor"] = build_item_source_anchor(c, doc_obj, target_it)
+                if entry.get("op_type") == "item_confirm":
+                    target_it["status"] = "confirmed"
+                    target_it["human_verified"] = dict(
+                        status="source_verified",
+                        at=stamp(),
+                        actor="律师",
+                        content_fp=target_it["source_anchor"]["content_fp"],
+                        source_anchor=target_it["source_anchor"],
+                        doc_version=c.get("version", 1),
+                    )
         elif action == "keep_new" and doc_obj:
-            target_it = next((x for x in doc_obj.get("items", []) if x["id"] == entry.get("item_id")), None)
+            target_it = next((x for x in doc_obj.get("items", []) if x["id"] == (res.get("item") or entry.get("item_id"))), None)
             if target_it:
                 target_it.pop("recheck", None)
                 target_it.pop("reorg_notice", None)
         elif action == "restore_as_manual" and doc_obj:
-            anc = entry.get("source_anchor") or {}
-            pg = int(entry.get("page") or 0)
+            pg = resolved_pg
             if not 0 <= pg < len(doc_obj.get("refs") or []):
-                pg = 0
+                raise ValueError("原件页码超出当前材料范围，未执行补回")
             boxes = anc.get("boxes") or entry.get("regions") or []
             new_it = dict(
                 id=uuid.uuid4().hex,
@@ -1754,6 +1886,10 @@ def apply(c, body, pack, amount_validator):
             new_it["source_anchor"] = build_item_source_anchor(c, doc_obj, new_it)
             doc_obj.setdefault("items", []).append(new_it)
             doc_obj["checked"] = False
+        if doc_obj and resolved_pg is not None:
+            entry["doc"] = doc_obj["id"]
+            entry["page"] = resolved_pg
+            entry["doc_title"] = doc_obj.get("title") or doc_obj["id"]
         entry["resolved"] = True
         entry["resolution"] = action
         entry["resolved_at"] = stamp()
@@ -1788,6 +1924,7 @@ def apply(c, body, pack, amount_validator):
         if cat != d.get("category"):
             _mark_manual_field(d, "category")
         d.update(title=new_title, category=cat)
+        doc_refs.rebind_persisted_refs(c)
     elif op in ("split", "merge", "recompose"):
         organize(c, d, body)
     elif op == "ocr":

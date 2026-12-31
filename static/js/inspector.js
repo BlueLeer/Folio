@@ -114,11 +114,25 @@ function nextUnfinishedDoc() {
 
 export function returnContextBar() {
   const ctx = S.returnContext
-  if (!ctx || !S.c || ctx.caseId !== S.c.id) return ''
-  return `<div class="return-ctx-bar">
-    <span>正在核对：${esc(ctx.refLabel || S.d?.title || '')}</span>
-    <div class="line">${btn('returnctx', '← 返回刚才的争点', 'solid tiny')}${ib('clearreturnctx', 'close', '收起返回条')}</div>
-  </div>`
+  if (ctx && S.c && ctx.caseId === S.c.id) {
+    return `<div class="return-ctx-bar">
+      <span>正在核对：${esc(ctx.refLabel || S.d?.title || '')}</span>
+      <div class="line">${btn('returnctx', '← 返回刚才的争点', 'solid tiny')}${ib('clearreturnctx', 'close', '收起返回条')}</div>
+    </div>`
+  }
+  const nav = S.pendingNav
+  if (nav && S.c && nav.caseId === S.c.id && (nav.targets || []).length >= 2) {
+    const total = nav.targets.length
+    const curIdx = Math.min(Math.max(0, nav.activeIdx || 0), total - 1)
+    const curTg = nav.targets[curIdx]
+    const curDoc = curTg?.doc ? byId(curTg.doc) : null
+    const curLabel = `${curDoc?.title || curTg?.title || '相关材料'} 第 ${(curTg?.page || 0) + 1} 页`
+    return `<div class="return-ctx-bar is-nav-group">
+      <span class="truncate">对照查看（${curIdx + 1}/${total}）：<strong>${esc(nav.topic || '')}</strong> · ${esc(curLabel)}</span>
+      <div class="line">${btn('pdnavstep:-1', '上一处', 'outline tiny')}${btn('pdnavstep:1', '下一处', 'outline tiny')}${ib('clearpendingnav', 'close', '关闭对照切换条')}</div>
+    </div>`
+  }
+  return ''
 }
 
 export function facts() {

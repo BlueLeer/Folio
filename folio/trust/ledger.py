@@ -114,19 +114,27 @@ def save_ledger_state(case_dir, state):
     os.replace(tmp, p)
 
 
-def _extract_span_meta(doc, sids):
+def _extract_span_meta(doc, sids, *, page=None):
     spans = doc.get("spans") or []
     by_id = {s["id"]: s for s in spans if isinstance(s, dict) and s.get("id")}
-    matched = [by_id[sid] for sid in (sids or []) if sid in by_id]
+    req_sids = [sid for sid in (sids or []) if sid]
+    matched = [by_id[sid] for sid in req_sids if sid in by_id]
+    span_missing = bool(req_sids) and not matched
     text = " ".join(str(s.get("text") or "") for s in matched).strip()
-    if not text:
-        text = " ".join(str(t or "") for t in (doc.get("text") or [])).strip()
+    if not text and not req_sids:
+        # 仅当调用方未提供具体 SID 时，允许限缩到单页文本（绝不跨页拼接整份材料以防他页“退款”字样反转金额）
+        texts = doc.get("text") or []
+        if page is not None and isinstance(page, int) and 0 <= page < len(texts):
+            text = str(texts[page] or "").strip()
+        elif len(texts) == 1:
+            text = str(texts[0] or "").strip()
     m_ref = _BANK_REF_RE.search(text)
     m_cp = _COUNTERPARTY_RE.search(text)
     return dict(
         text=text,
         bank_reference=m_ref.group(1) if m_ref else "",
         counterparty=m_cp.group(1) if m_cp else "",
+        span_missing=span_missing,
     )
 
 
@@ -206,10 +214,11 @@ def extract_vouchers_and_obligations(case, state=None):
                 if not fen_signed:
                     continue
                 did = r.get("d") or ""
-                doc = docs_by_id.get(did) or {}
-                if doc.get("ignored"):
+                doc = docs_by_id.get(did)
+                if not doc or doc.get("ignored"):
                     continue
-                meta = _extract_span_meta(doc, r.get("sids") or [])
+                pg_i = int(r.get("page") or 0)
+                meta = _extract_span_meta(doc, r.get("sids") or [], page=pg_i)
                 # 方向 2 模型结构化字段优先（跨多列表格流水），仅在模型未填写时退回正则提取
                 model_ref = str(r.get("bank_ref") or r.get("bank_reference") or "").strip()
                 model_cp = str(r.get("counterparty") or "").strip()
@@ -264,7 +273,7 @@ def extract_vouchers_and_obligations(case, state=None):
                     continue
                 pg_idx = int(it.get("page") or 0)
                 sids = list(it.get("sids") or ([it["sid"]] if it.get("sid") else []))
-                meta = _extract_span_meta(d, sids)
+                meta = _extract_span_meta(d, sids, page=pg_idx)
                 direction = _infer_direction(it.get("title") or "", vals.get("direction") or "", meta["text"], raw_amt)
                 ref_pair = (
                     refs[pg_idx]

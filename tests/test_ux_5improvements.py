@@ -51,9 +51,10 @@ def test_multipage_roles_no_false_positive_on_contract():
     }
     res = cross_audit._audit_multipage_roles({"docs": [contract_doc, mixed_doc]})
     topics = [r["topic"] for r in res]
-    assert "多页异构材料 · E01" in topics, topics
-    assert "多页异构材料 · E10" not in topics, topics
-    e01_finding = next(r for r in res if r["topic"] == "多页异构材料 · E01")
+    assert topics == ["多页异构材料 · 解除劳动合同通知"], topics
+    assert not any("E01" in t or "E10" in t for t in topics), topics
+    e01_finding = next(r for r in res if r["topic"] == "多页异构材料 · 解除劳动合同通知")
+    assert e01_finding["rule_id"] == "multipage_heterogeneous"
     assert "送达凭证与附表备注" in e01_finding["text"]
 
 

@@ -17,6 +17,7 @@ import operator
 import re
 from datetime import date
 
+from folio.core import doc_refs
 from folio.trust import scope_guard
 
 SCHEMA_VERSION = "case-facts/1"
@@ -385,6 +386,7 @@ def _validate_single_rec(doc, doc_full_text, rr, fid, warnings):
                 eff_prof = per_pg[rk]
         is_stmt = eff_prof in ("chat", "sms")
 
+    rec_src = doc_refs.page_src_ref(doc, loc_hit["page"])
     rec_out = dict(
         d=did,
         doc_title=doc.get("title", did),
@@ -404,6 +406,8 @@ def _validate_single_rec(doc, doc_full_text, rr, fid, warnings):
         stmt=bool(is_stmt),
         loose=bool(rr.get("loose")),
     )
+    if rec_src:
+        rec_out["src"] = rec_src
     raw_dr = str(rr.get("date_role") or "").strip().lower()
     if raw_dr in DATE_ROLE_LABELS:
         rec_out["date_role"] = raw_dr
@@ -1217,10 +1221,14 @@ def detect_conflicts(facts, arith_mismatches=()):
                     rl = DATE_ROLE_LABELS.get(_infer_date_role(r), "语义未明")
                     q_snip = str(r.get("q") or "").strip()[:48]
                     q_part = f"（原文：“{q_snip}”）" if q_snip else ""
-                    desc_bits.append(f"{r['d']}（{r['doc_title']}·{rl}）记为 {r['s']}{q_part}")
+                    d_lbl = r.get("doc_title") or "相关材料"
+                    d_book = d_lbl if d_lbl.startswith("《") else f"《{d_lbl}》"
+                    desc_bits.append(f"{d_book}（{rl}）记为 {r['s']}{q_part}")
+                extra_cnt = f"等共 {len(conflict_recs)} 处" if len(conflict_recs) > 4 else ""
                 out.append(
                     dict(
                         id=f"CF-DATE-{f['id']}",
+                        rule_id="fact_date_conflict",
                         kind="date_conflict",
                         fact_id=f["id"],
                         date_roles=list(dict.fromkeys(conflict_roles)),
@@ -1228,21 +1236,27 @@ def detect_conflicts(facts, arith_mismatches=()):
                         text=(
                             f"关于“{f['title']}”（{'/'.join(role_labels)}），不同材料记载的日期不一致："
                             + "；".join(desc_bits)
+                            + extra_cnt
                             + "。请对照原件核实。"
                         ),
                         targets=[
-                            dict(
-                                doc=r["d"],
-                                item=r["item"],
-                                title=r["doc_title"],
-                                page=r["page"],
-                                sids=r["sids"],
-                                regions=r["regions"],
-                                q=r.get("q", ""),
-                                date_role=_infer_date_role(r),
-                                date_role_label=DATE_ROLE_LABELS.get(_infer_date_role(r), "语义未明"),
-                            )
-                            for r in conflict_recs[:4]
+                            {
+                                **dict(
+                                    doc=r["d"],
+                                    item=r["item"],
+                                    title=r["doc_title"],
+                                    page=r["page"],
+                                    sids=r["sids"],
+                                    regions=r["regions"],
+                                    q=r.get("q", ""),
+                                    role=DATE_ROLE_LABELS.get(_infer_date_role(r), "语义未明"),
+                                    snippet=r["s"],
+                                    date_role=_infer_date_role(r),
+                                    date_role_label=DATE_ROLE_LABELS.get(_infer_date_role(r), "语义未明"),
+                                ),
+                                **({"src": r["src"]} if r.get("src") else {}),
+                            }
+                            for r in conflict_recs
                         ],
                     )
                 )
@@ -1253,33 +1267,64 @@ def detect_conflicts(facts, arith_mismatches=()):
             desc_parts = []
             for r in amt_recs[:4]:
                 nat = f"（{r['nature']}）" if r.get("nature") else ""
-                desc_parts.append(f"{r['d']}（{r['doc_title']}）记为 {r['amt']:,.2f}{nat}")
+                d_lbl = r.get("doc_title") or "相关材料"
+                d_book = d_lbl if d_lbl.startswith("《") else f"《{d_lbl}》"
+                desc_parts.append(f"{d_book}记为 {r['amt']:,.2f}{nat}")
+            extra_amt = f"等共 {len(amt_recs)} 处" if len(amt_recs) > 4 else ""
             out.append(
                 dict(
                     id=f"CF-AMT-{f['id']}",
+                    rule_id="fact_amount_conflict",
                     kind="amount_conflict",
                     fact_id=f["id"],
                     topic=f"金额/口径差异待核 · {f['title']}",
-                    text=f"关于“{f['title']}”，不同材料记载存在差异：" + "；".join(desc_parts) + "。各自文书性质与实际履行需另核。",
+                    text=f"关于“{f['title']}”，不同材料记载存在差异：" + "；".join(desc_parts) + extra_amt + "。各自文书性质与实际履行需另核。",
                     targets=[
-                        dict(doc=r["d"], item=r["item"], title=r["doc_title"], page=r["page"], sids=r["sids"], regions=r["regions"])
-                        for r in amt_recs[:4]
+                        {
+                            **dict(
+                                doc=r["d"],
+                                item=r["item"],
+                                title=r["doc_title"],
+                                page=r["page"],
+                                sids=r["sids"],
+                                regions=r["regions"],
+                                role=r.get("nature") or "金额记载",
+                                snippet=f"{r['amt']:,.2f}",
+                            ),
+                            **({"src": r["src"]} if r.get("src") else {}),
+                        }
+                        for r in amt_recs
                     ],
                 )
             )
     for idx, m in enumerate(arith_mismatches, 1):
+        d_lbl = m.get("doc_title") or "相关材料"
+        d_book = d_lbl if d_lbl.startswith("《") else f"《{d_lbl}》"
         out.append(
             dict(
                 id=f"CF-ARITH-{m['d']}-{idx}",
+                rule_id="fact_arith_mismatch",
                 kind="arith_mismatch",
                 fact_id="",
                 expr=m["expr"],
                 expected=m["expected"],
                 computed=m["computed"],
                 topic=f"算式核对不一致 · {m['title']}",
-                text=f"{m['d']} 载明结果 {m['expected']:,.2f}，按算式 {m['expr']} 实算为 {m['computed']:,.2f}（差额 {m['diff']:+,.2f}）。请复核原件计算过程。",
+                text=f"{d_book}载明结果 {m['expected']:,.2f}，按算式 {m['expr']} 实算为 {m['computed']:,.2f}（差额 {m['diff']:+,.2f}）。请复核原件计算过程。",
                 targets=[
-                    dict(doc=m["d"], item=m["item"], title=m["doc_title"], page=m["page"], sids=m["sids"], regions=m["regions"])
+                    {
+                        **dict(
+                            doc=m["d"],
+                            item=m["item"],
+                            title=m["doc_title"],
+                            page=m["page"],
+                            sids=m["sids"],
+                            regions=m["regions"],
+                            role="算式原件",
+                            snippet=f"{m['expected']:,.2f}",
+                        ),
+                        **({"src": m["src"]} if m.get("src") else {}),
+                    }
                 ],
             )
         )
@@ -1291,22 +1336,51 @@ def rebind_case_facts(case):
     bundle = case.get("case_facts")
     if not isinstance(bundle, dict) or not bundle.get("facts"):
         return bundle
-    # 建立 sid → (doc, page, box) 全局索引，支持拆页/并页后仍能精准找到原件 span
-    sid_index = {}
-    for d in case.get("docs", []):
-        for s in d.get("spans") or []:
-            sid_index[s["id"]] = (d, s.get("page", 0), s.get("box"))
+    ref_idx = doc_refs.build_index(case)
 
     def _rebind_entry(entry):
         sids = list(entry.get("sids") or [])
-        hits = [sid_index[sid] for sid in sids if sid in sid_index]
+        hits = [ref_idx.sid_to_loc[sid] for sid in sids if sid in ref_idx.sid_to_loc]
         if hits:
-            d0, pg0, _ = hits[0]
-            entry["d"] = d0["id"]
-            entry["doc_title"] = d0.get("title", d0["id"])
-            entry["page"] = pg0
-            entry["regions"] = [b for _, _, b in hits if b]
-            entry["item"] = _find_item_for_sids(d0, pg0, sids)
+            loc_set = {(d["id"], pg) for d, pg, _ in hits}
+            if len(loc_set) == 1:
+                d0, pg0, _ = hits[0]
+                entry["d"] = d0["id"]
+                entry["doc_title"] = ref_idx.doc_label(d0)
+                entry["page"] = pg0
+                entry["loc"] = f"第{pg0 + 1}页"
+                entry["regions"] = [
+                    list(sp["box"]) for _, _, sp in hits if isinstance(sp.get("box"), (list, tuple)) and len(sp["box"]) == 4
+                ]
+                entry["item"] = _find_item_for_sids(d0, pg0, sids)
+                src = doc_refs.page_src_ref(d0, pg0)
+                if src:
+                    entry["src"] = src
+                entry["anchor_status"] = "ignored" if d0.get("ignored") else "active"
+            else:
+                entry["anchor_status"] = "ambiguous"
+            return
+        # 无 sids 命中时，仅按不可变物理源页 src 做页级导航回配（不伪造 sids 有效性）
+        raw_src = entry.get("src")
+        if isinstance(raw_src, (list, tuple)) and len(raw_src) >= 2 and raw_src[0]:
+            locs = ref_idx.src_to_locs.get((str(raw_src[0]), int(raw_src[1]))) or []
+            if len(locs) == 1:
+                d0, pg0 = locs[0]
+                entry["d"] = d0["id"]
+                entry["doc_title"] = ref_idx.doc_label(d0)
+                entry["page"] = pg0
+                entry["loc"] = f"第{pg0 + 1}页"
+                entry["anchor_status"] = "ignored" if d0.get("ignored") else ("span_missing" if sids else "active")
+                return
+        d_cur = ref_idx.docs_by_id.get(str(entry.get("d") or ""))
+        if d_cur:
+            entry["doc_title"] = ref_idx.doc_label(d_cur)
+            src = doc_refs.page_src_ref(d_cur, entry.get("page", 0))
+            if src and not entry.get("src"):
+                entry["src"] = src
+            entry["anchor_status"] = "ignored" if d_cur.get("ignored") else ("span_missing" if sids else "active")
+        else:
+            entry["anchor_status"] = "missing"
 
     for f in bundle.get("facts") or []:
         for r in f.get("recs") or []:

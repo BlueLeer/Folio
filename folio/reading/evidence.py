@@ -10,6 +10,7 @@ from itertools import combinations
 from difflib import SequenceMatcher
 from pathlib import Path
 from decimal import Decimal
+from folio.core import doc_refs
 from folio.facts import case_facts
 from folio.reading import chat_summary
 from folio.reading import cross_audit
@@ -1131,9 +1132,20 @@ def audit(c):
             if it.get("code"):
                 facts[it["code"].split(":")[0]].append((d, it))
 
-    def flag(topic, text, refs):
-        targets = [dict(doc=d["id"], item=x["id"], title=d["title"], page=x["page"]) for d, x in refs]
-        links.append(dict(topic=topic, text=text, targets=targets))
+    ref_idx = doc_refs.build_index(c)
+    def flag(topic, text, refs, *, rule_id="", topic_base=""):
+        targets = [
+            t
+            for d, x in refs
+            for t in (doc_refs.make_target(ref_idx, d, item=x),)
+            if t
+        ]
+        entry = dict(topic=topic, text=text, targets=targets)
+        if rule_id:
+            entry["rule_id"] = rule_id
+        if topic_base:
+            entry["topic_base"] = topic_base
+        links.append(entry)
 
     def val(r, k):
         return r[1].get("values", {}).get(k)
@@ -1159,6 +1171,8 @@ def audit(c):
             "姓名待核",
             "报告姓名有不同读法。请对照证件与各报告的姓名栏，合照中的证件不能替代报告登记。",
             names + conflicted,
+            rule_id="patient_name_check",
+            topic_base="姓名待核",
         )
     for code, extra, title in [("opinion", "imaging", "检查报告"), ("impression", "injury", "病情证明")]:
         for a, b in combinations(facts[code], 2):
@@ -1175,13 +1189,19 @@ def audit(c):
                 "疑似重复 · " + title,
                 "两张照片有两处主要记载高度相似。原件已分别保留，请核对是否为同一份材料。",
                 [a, b],
+                rule_id="duplicate_photo",
+                topic_base="疑似重复 · " + title,
             )
     for a, b in combinations(facts["stats"], 2):
         if not val(a, "days") or a[1]["values"] != b[1]["values"]:
             continue
         if a[0]["title"] != b[0]["title"]:
             flag(
-                "考勤统计待核", "两页顶部显示相同的出勤天数与工时。请核对统计所属月份，暂不相加。", [a, b]
+                "考勤统计待核",
+                "两页顶部显示相同的出勤天数与工时。请核对统计所属月份，暂不相加。",
+                [a, b],
+                rule_id="attendance_stats_check",
+                topic_base="考勤统计待核",
             )
     for r in facts["punch"]:
         when = val(r, "date")
@@ -1191,6 +1211,8 @@ def audit(c):
                 "同日记录 · " + when,
                 "进出场与就诊或检查记录同日。请对照时间，不能由日期相同推定受伤时间。",
                 [r] + related,
+                rule_id="same_day_punch_medical",
+                topic_base="同日记录 · " + when,
             )
     seen = {}
     by_person = defaultdict(list)
@@ -1206,7 +1228,13 @@ def audit(c):
             continue
         k = (val(r, "holder"), val(r, "date"), val(r, "time"), val(r, "amount"), val(r, "direction"))
         if k in seen:
-            flag("可能为同一笔交易", "时间、户名和金额相同，以下试算仅计一次。", [seen[k], r])
+            flag(
+                "可能为同一笔交易",
+                "时间、户名和金额相同，以下试算仅计一次。",
+                [seen[k], r],
+                rule_id="duplicate_bank_tx",
+                topic_base="可能为同一笔交易",
+            )
             continue
         seen[k] = r
         if val(r, "direction") == "入账" and val(r, "holder"):
@@ -1233,27 +1261,41 @@ def audit(c):
             "入账核对",
             summary,
             sorted(rows, key=lambda r: val(r, "date")),
+            rule_id="bank_inflow_summary",
+            topic_base="入账核对",
         )
     for a in facts["company"]:
         for b in facts["counterparty"]:
             if val(a, "company") and val(a, "company") in (val(b, "counterparty") or ""):
-                flag("企业名称相符", "对方户名包含工商截图中的企业全称。这里只核对名称。", [a, b])
+                flag(
+                    "企业名称相符",
+                    "对方户名包含工商截图中的企业全称。这里只核对名称。",
+                    [a, b],
+                    rule_id="company_name_match",
+                    topic_base="企业名称相符",
+                )
     links.extend(cross_audit.audit(c))
     for cl in chat_summary.audit_claims(c):
-        targets = [
-            dict(
-                doc=a["doc"],
-                item=a["item"],
-                title=a["title"],
-                page=a["page"],
-                sids=a["sids"],
-                regions=a["regions"],
-            )
-            for a in cl["anchors"]
-        ]
+        targets = doc_refs.project_targets(
+            ref_idx,
+            [
+                dict(
+                    doc=a["doc"],
+                    item=a["item"],
+                    title=a["title"],
+                    page=a["page"],
+                    sids=a["sids"],
+                    regions=a["regions"],
+                    role="聊天原话",
+                )
+                for a in cl["anchors"]
+            ],
+        )
         conv_prefix = (cl["conversation_title"] + " · ") if cl.get("show_conv") else ""
         links.append(
             dict(
+                rule_id="chat_claim",
+                topic_base="聊天陈述",
                 topic="聊天陈述 · " + conv_prefix + cl["topic"],
                 text=cl["text"],
                 targets=targets,

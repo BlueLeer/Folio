@@ -105,8 +105,10 @@ export function renderDeliverablesModal() {
           .map((dd) =>
             btn(
               'jumpdoc:' + dd.doc_id,
-              esc(`${dd.doc_id} · ${dd.title.slice(0, 14)}`) + (dd.pages > 1 ? `(${dd.pages}页)` : ''),
+              esc(dd.title.slice(0, 18)) + (dd.pages > 1 ? ` (${dd.pages}页)` : ''),
               'anchor doc-chip',
+              false,
+              dd.title,
             ),
           )
           .join('')
@@ -133,7 +135,7 @@ export function renderDeliverablesModal() {
         const moveDocRows = (r.doc_details || [])
           .map(
             (dd) =>
-              `<div class="ev-member"><span>${esc(dd.doc_id)} · ${esc(dd.title)}（${dd.pages}页）</span><div class="line">${
+              `<div class="ev-member"><span>${esc(dd.title)}（${dd.pages}页）</span><div class="line">${
                 r.doc_count > 1 ? btn('movedoc:' + dd.doc_id + ':__new__', '拆出单成一组', 'outline tiny') : ''
               }${btn('movedoc:' + dd.doc_id + ':__exclude__', '移出目录', 'text tiny')}</div></div>`,
           )
@@ -189,7 +191,7 @@ export function renderDeliverablesModal() {
       ? `<details class="f-thread"><summary>未入对外目录的材料（${pool.length} 件）</summary>${pool
           .map(
             (ex) =>
-              `<div class="ev-pool-row"><div><strong>${esc(ex.doc_id)} · ${esc(ex.title)}</strong>（${ex.pages} 页）<br><small>${esc(
+              `<div class="ev-pool-row"><div><strong>${esc(ex.title)}</strong>（${ex.pages} 页）<br><small>${esc(
                 ex.reason,
               )}</small></div><div class="line">${btn('jumpdoc:' + ex.doc_id, '查看原图', 'text tiny')}${btn(
                 'movedoc:' + ex.doc_id + ':__restore__',
@@ -278,20 +280,35 @@ export function renderDeliverablesModal() {
       `<div class="audience-banner is-internal"><span class="f-tag danger">仅限内部留存</span><span>包含冲突分析、未核疑点、单方陈述与办案批注，严禁直接对外提交或发送对方。</span></div>` +
       renderExportBannerFor(est.internal, '内部《核验底稿》')
     const actDocs = activeDocs()
-    const docOpts = actDocs.map((d) => `<option value="${esc(d.id)}">${esc(d.id)} · ${esc(d.title)}</option>`).join('')
+    const docOpts = actDocs.map((d) => `<option value="${esc(d.id)}">${esc(d.title)}</option>`).join('')
+    const liveTitleOf = (tg) => {
+      const liveDoc = tg?.doc ? byId(tg.doc) : null
+      return liveDoc?.title || tg?.title || '相关材料'
+    }
+    const renderTargetPills = (tgs, prefix = '', maxInline = 4) => {
+      const list = tgs || []
+      if (!list.length) return ''
+      const makePill = (tg) => {
+        const roleTag = tg.role ? ` · ${tg.role}` : ''
+        const deadTag = tg.status === 'ignored' ? '（已忽略）' : tg.status === 'missing' ? '（已移除）' : ''
+        const label = `${prefix}${liveTitleOf(tg)} 第${(tg.page || 0) + 1}页${roleTag}${deadTag}`
+        return btn('seefact:' + reg(tg), esc(label) + icon('loc', 11), tg.status === 'missing' || tg.status === 'ignored' ? 'anchor is-muted' : 'anchor')
+      }
+      const head = list.slice(0, maxInline).map(makePill).join('')
+      if (list.length <= maxInline) return head
+      const rest = list.slice(maxInline).map(makePill).join('')
+      return `${head}<details class="tg-more"><summary class="anchor">+${list.length - maxInline} 处</summary><div class="tl-pills mt4">${rest}</div></details>`
+    }
     const suppTrackHtml = (ib.client_questions || [])
       .map((q) => {
         const st = q.status || (q.done ? 'verified' : 'pending')
         const stLabel = { pending: '待补', received: '已收到', verified: '已核实' }[st]
         const stCls = { pending: 'warn', received: 'agr', verified: 'ok' }[st]
-        const srcPills = (q.targets || [])
-          .slice(0, 3)
-          .map((tg) => btn('seefact:' + reg(tg), `回到原问题：${esc(tg.title || tg.doc)} P${(tg.page || 0) + 1}` + icon('loc', 11), 'anchor'))
-          .join('')
+        const srcPills = renderTargetPills(q.targets || [], '原出处：', 3)
         const linkedPills = (q.linked_docs || [])
           .map((did) => {
             const dObj = byId(did)
-            return btn('jumpdoc:' + did, `补入材料：${esc(dObj?.title || did)}`, 'anchor doc-chip')
+            return btn('jumpdoc:' + did, `补入材料：${esc(dObj?.title || '相关材料')}`, 'anchor doc-chip')
           })
           .join('')
         const linkCtrl =
@@ -311,10 +328,7 @@ export function renderDeliverablesModal() {
         : ''
     const cfHtml = (ib.conflicts || [])
       .map((x) => {
-        const pills = (x.targets || [])
-          .slice(0, 4)
-          .map((tg) => btn('seefact:' + reg(tg), esc(`${tg.doc} · 第${(tg.page || 0) + 1}页`) + icon('loc', 11), 'anchor'))
-          .join('')
+        const pills = renderTargetPills(x.targets || [], '', 4)
         let badge = ''
         let auditOps = ''
         if (x.source === 'case_facts') {
@@ -363,9 +377,7 @@ export function renderDeliverablesModal() {
       .join('')
     const stmtHtml = (ib.stmt_only_facts || [])
       .map((sf) => {
-        const pills = (sf.targets || [])
-          .map((tg) => btn('seefact:' + reg(tg), esc(`${tg.doc} · 第${(tg.page || 0) + 1}页`) + icon('loc', 11), 'anchor'))
-          .join('')
+        const pills = renderTargetPills(sf.targets || [], '', 4)
         return `<div class="finding"><div class="f-top"><strong>${esc(sf.id)} · ${esc(sf.title)}</strong><span class="f-tag warn">单方陈述</span></div><div class="tl-pills">${pills}</div></div>`
       })
       .join('')
@@ -522,10 +534,10 @@ Object.assign(actions, {
         question = grp.default_gap_question || `关于「${grp.title}」，烦请协助补充相关原始书面或电子凭证。`
         targets = (grp.rows || [])
           .flatMap((r) => r.support_refs || [])
-          .slice(0, 3)
+          .slice(0, 12)
           .map((sr) => ({
             doc: sr.doc,
-            title: sr.doc_title || sr.doc,
+            title: sr.doc_title || byId(sr.doc)?.title || '相关材料',
             page: sr.page || 0,
             sids: sr.sids || [],
             regions: sr.regions || [],
@@ -539,9 +551,9 @@ Object.assign(actions, {
         category = row.issue_title?.slice(0, 12) || '争点补证'
         why = `争点「${row.issue_title}」：${row.proposition}`
         question = `关于「${row.proposition.slice(0, 60)}」，烦请核实并补充相关书面凭证或清晰原件。`
-        targets = (row.support_refs || []).slice(0, 2).map((sr) => ({
+        targets = (row.support_refs || []).slice(0, 12).map((sr) => ({
           doc: sr.doc,
-          title: sr.doc_title || sr.doc,
+          title: sr.doc_title || byId(sr.doc)?.title || '相关材料',
           page: sr.page || 0,
           sids: sr.sids || [],
           regions: sr.regions || [],
@@ -572,9 +584,9 @@ Object.assign(actions, {
             ? `关于「${item.topic}」，现有材料记载存在差异，请协助核实并提供相应原始凭证。`
             : `请协助核对《${item.docTitle}》第 ${(item.page || 0) + 1} 页相关内容，如有更清晰原件或补充材料请发给我们。`
         targets = item.targets?.length
-          ? item.targets.slice(0, 2)
+          ? item.targets.slice(0, 16)
           : item.doc
-            ? [{ doc: item.doc, title: item.docTitle || item.doc, page: item.page || 0, item: item.item || '', sids: item.sid ? [item.sid] : [], regions: item.box?.length ? [item.box] : [] }]
+            ? [{ doc: item.doc, title: item.docTitle || byId(item.doc)?.title || '相关材料', page: item.page || 0, item: item.item || '', sids: item.sid ? [item.sid] : [], regions: item.box?.length ? [item.box] : [] }]
             : []
       }
     }

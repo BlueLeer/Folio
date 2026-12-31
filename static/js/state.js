@@ -52,6 +52,7 @@ export const S = {
   showLedger: false,
   outboundPreview: null,
   pendingDrawerOpen: false,
+  pendingNav: null,
   returnContext: null,
   caseQuery: '',
   pendingLinkGapKey: '',
@@ -138,12 +139,15 @@ export function pageRotation(doc, n) {
 export function saveResumePoint(cid, doc, page = 0, tab = 0) {
   if (!cid || !doc?.id) return
   try {
+    const pg = Math.max(0, Number(page) || 0)
+    const ref = Array.isArray(doc.refs?.[pg]) && doc.refs[pg].length >= 2 ? [String(doc.refs[pg][0]), Number(doc.refs[pg][1])] : null
     localStorage.setItem(
       'folio:resume:' + cid,
       JSON.stringify({
         docId: doc.id,
         docTitle: doc.title || doc.id,
-        page: Math.max(0, Number(page) || 0),
+        page: pg,
+        src: ref,
         tab: [0, 1, 2].includes(Number(tab)) ? Number(tab) : 0,
         at: Date.now(),
       }),

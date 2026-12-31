@@ -514,16 +514,19 @@ def _detect_duplicates_deterministic(case, active_docs, clues_by_id):
             continue
         ranked = sorted(dids, key=lambda x: _doc_richness(active_by_id[x]), reverse=True)
         keeper = ranked[0]
+        keeper_title = active_by_id[keeper].get("title") or "同卷材料"
         for dup_id in ranked[1:]:
             dup_map[dup_id] = dict(
                 keeper=keeper,
-                reason=f"与 {keeper}（{active_by_id[keeper].get('title') or keeper}）原件哈希与页码集合完全一致，系重复文件",
+                reason=f"与《{keeper_title}》原件哈希与页码集合完全一致，系重复文件",
                 exact=True,
             )
 
-    # 2) evidence.audit 疑似重复线索（仅作疑似对比，不升格为 exact 副本）
+    # 2) evidence.audit 疑似重复线索（仅作疑似对比，不升格为 exact 副本；按 rule_id 判定，绝不靠标题子串误伤）
     for a in evidence.audit(case):
-        if "重复" not in (a.get("topic") or ""):
+        rid = str(a.get("rule_id") or "").strip()
+        is_dup = (rid == "duplicate_photo") if rid else str(a.get("topic") or "").strip().startswith("疑似重复")
+        if not is_dup:
             continue
         dids = []
         for tg in a.get("targets") or []:
@@ -533,12 +536,13 @@ def _detect_duplicates_deterministic(case, active_docs, clues_by_id):
         if len(dids) >= 2:
             ranked = sorted(dids, key=lambda x: _doc_richness(active_by_id[x]), reverse=True)
             keeper = ranked[0]
+            keeper_title = active_by_id[keeper].get("title") or "同卷材料"
             for dup_id in ranked[1:]:
                 dup_map.setdefault(
                     dup_id,
                     dict(
                         keeper=keeper,
-                        reason=f"与 {keeper}（{active_by_id[keeper].get('title') or keeper}）关键记载高度相似，建议并排核对是否为重复拍摄",
+                        reason=f"与《{keeper_title}》关键记载高度相似，建议并排核对是否为重复拍摄",
                         exact=False,
                     ),
                 )
@@ -576,11 +580,12 @@ def _detect_duplicates_deterministic(case, active_docs, clues_by_id):
                 keeper, dup = (id_a, id_b) if _doc_richness(da) >= _doc_richness(db) else (id_b, id_a)
                 nums_same = clues_by_id[id_a]["num_tokens"] == clues_by_id[id_b]["num_tokens"]
                 is_exact = bool(ta == tb and nums_same)
+                keeper_title = active_by_id[keeper].get("title") or "同卷材料"
                 dup_map.setdefault(
                     dup,
                     dict(
                         keeper=keeper,
-                        reason=f"与 {keeper}（{active_by_id[keeper].get('title') or keeper}）文字相似度 {int(ratio * 100)}%"
+                        reason=f"与《{keeper_title}》文字相似度 {int(ratio * 100)}%"
                         + ("且数字完全一致" if is_exact else "（请核对金额/日期/签章是否一致）"),
                         exact=is_exact,
                     ),
@@ -1019,15 +1024,33 @@ def build_rules_plan(case, *, _clues=None):
                         source="rules",
                     )
                 )
+    active_by_id_rules = {d["id"]: d for d in active_docs}
+    existing_groups_rules = set(reading.case_groups(case))
     if len(notice_docs) >= 2:
-        categories.append(
-            dict(
-                name="通知与函件",
-                reason=f"检测到 {len(notice_docs)} 份独立通知书/函件，建议单列分类集中核对送达与时间线",
-                docs=notice_docs,
-                source="rules",
-            )
-        )
+        pending_notice = [
+            did for did in notice_docs
+            if (active_by_id_rules[did].get("category") or "其他材料") != "通知与函件"
+        ]
+        if pending_notice:
+            if "通知与函件" in existing_groups_rules and len(pending_notice) == 1:
+                moves.append(
+                    dict(
+                        doc=pending_notice[0],
+                        to_category="通知与函件",
+                        reason="检测到独立通知书/函件，建议归入已有分类「通知与函件」",
+                        source="rules",
+                    )
+                )
+            else:
+                target_docs = pending_notice if "通知与函件" in existing_groups_rules else notice_docs
+                categories.append(
+                    dict(
+                        name="通知与函件",
+                        reason=f"检测到 {len(target_docs)} 份独立通知书/函件，建议单列分类集中核对送达与时间线",
+                        docs=target_docs,
+                        source="rules",
+                    )
+                )
 
     overview = (
         f"全案当前有效材料 {len(active_docs)} 份；规则引擎检出 {len(merges)} 组待合并多图/证件、"
@@ -1532,9 +1555,12 @@ def validate_and_guard_plan(
         if is_new and cname_raw not in used_new_cats and len(used_new_cats) >= 4:
             rejected_invalid += 1
             continue
-        # 若新分类成员与某个既有分类 100% 重合（相当于整类无意义换名），降为非默认勾选
+        # 若提案内全部材料均已处于同名目标分类中，属于已生效的空操作，直接过滤不再重复建议
+        if all((active_by_id[did].get("category") or "其他材料") == cname_raw for did in dids):
+            continue
+        # 若新分类成员与某个异名既有分类 100% 重合（相当于整类无意义换名），降为非默认勾选
         dids_set = set(dids)
-        redundant_src = next((g for g, gset in existing_cat_sets.items() if gset == dids_set), "")
+        redundant_src = next((g for g, gset in existing_cat_sets.items() if g != cname_raw and gset == dids_set), "")
         cat_default = not bool(redundant_src)
         cat_note = f"与既有分类「{redundant_src}」成员完全重合，相当于整类改名，已取消默认勾选" if redundant_src else ""
 

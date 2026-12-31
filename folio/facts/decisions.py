@@ -25,10 +25,17 @@ def _source_ref(doc, page):
 
 
 def _live_span_text(doc, sids):
+    """返回 (live_text, matched_any)：当请求了 sids 且文档含 spans 时，区分“OCR 被清空”与“无 span 绑定”。"""
     if not doc or not sids:
-        return ""
-    by_sid = {s["id"]: s.get("text", "") for s in (doc.get("spans") or [])}
-    return "".join(by_sid.get(sid, "") for sid in sids)
+        return "", False
+    spans = doc.get("spans") or []
+    by_sid = {s["id"]: s.get("text", "") for s in spans if isinstance(s, dict) and s.get("id")}
+    matched = [sid for sid in sids if sid in by_sid]
+    if matched:
+        return "".join(by_sid.get(sid, "") for sid in sids), True
+    if spans:
+        return "__SPAN_MISSING__", True
+    return "", False
 
 
 def _option_sig(doc, rec):
@@ -51,7 +58,8 @@ def _target_fingerprint(case, target):
         doc = docs_by_id.get(opt.get("doc"))
         sref = _source_ref(doc, opt.get("page", 0)) if doc else f"{opt.get('doc', '')}/{opt.get('page', 0)}"
         sids = sorted(opt.get("sids") or [])
-        live_txt = _norm(_live_span_text(doc, sids) or opt.get("q", ""))
+        live_raw, has_live = _live_span_text(doc, sids)
+        live_txt = _norm(live_raw) if has_live else _norm(opt.get("q", ""))
         opt_rows.append(
             f"{sref}|{','.join(sids)}|{live_txt}|{opt.get('s', '')}|{opt.get('amt', '')}|{_norm(opt.get('nature', ''))}"
         )

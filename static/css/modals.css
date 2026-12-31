@@ -1165,6 +1165,38 @@ footer a.tiny {
   padding: 4px;
   font-size: 12px;
 }
+.brief-sum-box h4 {
+  font-size: 13px;
+  color: var(--ink);
+  margin: 12px 0 6px;
+}
+.brief-sum-box h4:first-child {
+  margin-top: 0;
+}
+.brief-sum-list,
+.brief-sum-docs {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--sub);
+  line-height: 1.65;
+}
+.brief-sum-docs {
+  list-style: none;
+  padding-left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.brief-sum-docs li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.brief-sum-docs small {
+  white-space: normal;
+}
 .textWrap {
   flex: 1;
   min-width: 0;

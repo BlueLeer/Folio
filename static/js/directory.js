@@ -32,7 +32,8 @@ export function activeSelectedIds() {
 export function dupHintDocIds() {
   const s = new Set()
   for (const a of S.c?.checks || []) {
-    if (!(a.topic || '').includes('重复')) continue
+    const isDup = a.rule_id ? a.rule_id === 'duplicate_photo' : (a.topic || '').startsWith('疑似重复')
+    if (!isDup) continue
     const tgs = a.targets || []
     if (tgs.length >= 2) {
       for (const t of tgs.slice(1)) if (t.doc) s.add(t.doc)

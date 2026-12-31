@@ -1,10 +1,173 @@
 /** 全局「待核」侧栏（可从阅卷、争点、出稿任意位置打开；分列冲突、疑似同笔、原文待辨、未核进度与按需展开的可能遗漏）。 */
 
-import { $, btn, esc, ib, icon, modal } from './dom.js'
+import { $, all, btn, esc, ib, icon, modal } from './dom.js'
 import { S, actions, activeDocs, byId, docProgress, done } from './state.js'
 import { askPrompt, close, dialog, toast } from './ui.js'
 import { api } from './api.js'
 import { draw, select, showWorkspace } from './viewer.js'
+
+export function resolveLiveTarget(tg) {
+  if (!tg || !S.c) return { status: 'missing', docObj: null, doc: '', page: 0, title: '原件已移除', item: '', sids: [], regions: [], precision: 'page' }
+  const docs = S.c.docs || []
+  const reqSids = (tg.sids?.length ? tg.sids : tg.sid ? [tg.sid] : []).map(String).filter(Boolean)
+  const reqItem = String(tg.item || '').trim()
+  const reqSrc = Array.isArray(tg.src) && tg.src.length >= 2 ? [String(tg.src[0]), Number(tg.src[1])] : null
+  let docObj = null
+  let page = 0
+  let matchedItem = null
+  let matchedSpans = []
+  let precision = tg.precision || ''
+  let status = 'missing'
+
+  // 1) 优先按 sids 精确定位（要求所有命中 span 位于同一材料同一页）
+  if (reqSids.length) {
+    const sidSet = new Set(reqSids)
+    const hits = []
+    for (const d of docs) {
+      for (const sp of d.spans || []) {
+        if (sidSet.has(String(sp.id))) hits.push({ d, sp, pg: Number(sp.page || 0) })
+      }
+    }
+    if (hits.length) {
+      const locs = new Set(hits.map((h) => `${h.d.id}:${h.pg}`))
+      docObj = hits[0].d
+      page = hits[0].pg
+      matchedSpans = hits.map((h) => h.sp)
+      if (locs.size === 1) {
+        matchedItem = reqItem ? (docObj.items || []).find((x) => x.id === reqItem && Number(x.page || 0) === page) || null : null
+        precision = matchedItem ? 'item' : 'span'
+        status = docObj.ignored ? 'ignored' : 'active'
+      } else {
+        status = 'ambiguous'
+        precision = 'page'
+      }
+    }
+  }
+
+  // 2) 其次按 item_id 定位
+  if (status === 'missing' && reqItem) {
+    for (const d of docs) {
+      const it = (d.items || []).find((x) => x.id === reqItem)
+      if (it) {
+        docObj = d
+        page = Number(it.page || 0)
+        matchedItem = it
+        precision = 'item'
+        status = d.ignored ? 'ignored' : 'active'
+        break
+      }
+    }
+  }
+
+  // 3) 其次按不可变物理源页 src=[source_id, source_page] 定位
+  if (status === 'missing' && reqSrc) {
+    const locs = []
+    for (const d of docs) {
+      const refs = d.refs || []
+      for (let i = 0; i < refs.length; i++) {
+        const r = refs[i]
+        if (Array.isArray(r) && String(r[0]) === reqSrc[0] && Number(r[1]) === reqSrc[1]) {
+          locs.push({ d, pg: i })
+        }
+      }
+    }
+    if (locs.length === 1) {
+      docObj = locs[0].d
+      page = locs[0].pg
+      precision = precision || 'page'
+      status = docObj.ignored ? 'ignored' : 'active'
+    } else if (locs.length > 1) {
+      docObj = locs[0].d
+      page = locs[0].pg
+      precision = 'page'
+      status = 'ambiguous'
+    }
+  }
+
+  // 4) 最后按逻辑坐标 (doc, page) 定位（严格校验页码合法，绝不静默夹断到第 1 页）
+  if (status === 'missing' && tg.doc) {
+    const d = byId(tg.doc)
+    const pgI = Number(tg.page || 0)
+    const pageCnt = Number(d?.pages || d?.refs?.length || 1)
+    if (d && Number.isInteger(pgI) && pgI >= 0 && pgI < pageCnt) {
+      docObj = d
+      page = pgI
+      matchedItem = reqItem ? (d.items || []).find((x) => x.id === reqItem && Number(x.page || 0) === pgI) || null : null
+      precision = precision || (matchedItem ? 'item' : reqSids.length ? 'span' : 'page')
+      status = d.ignored ? 'ignored' : 'active'
+    }
+  }
+
+  const liveRegions =
+    matchedSpans.length
+      ? matchedSpans.map((s) => s.box).filter((b) => Array.isArray(b) && b.length === 4)
+      : Array.isArray(tg.regions) && tg.regions.length
+        ? tg.regions
+        : matchedItem?.regions?.length
+          ? matchedItem.regions
+          : matchedItem?.box
+            ? [matchedItem.box]
+            : []
+
+  const fallbackTitle = tg.title && !/^E\d+$/.test(String(tg.title)) ? tg.title : '原件已变动'
+  return {
+    ...tg,
+    docObj,
+    doc: docObj ? docObj.id : tg.doc || '',
+    page,
+    title: docObj ? docObj.title || fallbackTitle : fallbackTitle,
+    item: matchedItem ? matchedItem.id : '',
+    matchedItem,
+    matchedSpans,
+    sids: reqSids,
+    regions: liveRegions,
+    precision: precision || 'page',
+    status,
+  }
+}
+
+export function navigateToTarget(tg, opts = {}) {
+  const res = resolveLiveTarget(tg)
+  if (res.status === 'missing' || !res.docObj) {
+    toast('该出处对应原件页已移除或变动，未能定位')
+    return false
+  }
+  if (res.status === 'ignored') {
+    toast(`《${res.title}》当前处于「已忽略」状态，如需核对请先在目录底部恢复`)
+    return false
+  }
+  if (opts.closeModal && modal.open) close(false)
+  showWorkspace('reading')
+  select(res.docObj, res.page)
+  if (res.matchedItem) {
+    S.tab = 0
+    S.expanded = !res.matchedItem.key
+    S.focus = res.regions.length ? { ...res.matchedItem, regions: res.regions } : res.matchedItem
+  } else if (res.matchedSpans.length) {
+    S.tab = 1
+    S.focus = res.regions.length ? { ...res.matchedSpans[0], regions: res.regions } : res.matchedSpans[0]
+  } else if (res.regions.length) {
+    S.focus = { page: res.page, regions: res.regions }
+  } else {
+    S.focus = null
+  }
+  draw()
+  $('.entry.on,.lineText.on')?.scrollIntoView({ block: 'center' })
+  if (res.precision === 'page' && !res.matchedItem && !res.matchedSpans.length && !opts.silent) {
+    toast(`已定位到《${res.title}》第 ${res.page + 1} 页（整页查看）`)
+  }
+  return true
+}
+
+function syncActiveTargetChips() {
+  const nav = S.pendingNav
+  all('#pending-drawer-wrap .pd-tg-chip').forEach((el) => {
+    const k = el.dataset.navCard || ''
+    const idx = Number(el.dataset.navIdx)
+    const on = Boolean(nav && nav.caseId === S.c?.id && nav.cardKey === k && nav.activeIdx === idx)
+    el.classList.toggle('is-active', on)
+  })
+}
 
 const EXC_KIND_MAP = {
   unexplained_material: '这段原文尚未摘录',
@@ -89,11 +252,15 @@ export function collectPendingItems() {
         conflicts.push(entry)
       }
     }
+    const seenChatKeys = new Set()
     for (let ci = 0; ci < (c.checks || []).length; ci++) {
       const a = c.checks[ci]
-      if (a.source === 'case_facts' || seenTopics.has(a.topic)) continue
-      if (String(a.topic || '').startsWith('聊天陈述 ·')) {
-        seenTopics.add(a.topic)
+      if (a.source === 'case_facts') continue
+      if (a.rule_id === 'chat_claim' || String(a.topic || '').startsWith('聊天陈述 ·')) {
+        const tg0 = a.targets?.[0]
+        const chatSig = `${a.topic}|${tg0?.doc || ''}|${tg0?.item || ci}`
+        if (seenChatKeys.has(chatSig)) continue
+        seenChatKeys.add(chatSig)
         chatClaims.push({
           id: `CHK-${ci}`,
           checkIdx: ci,
@@ -262,14 +429,58 @@ export function pendingButtonHtml() {
 }
 
 export function renderPendingDrawer() {
+  const prevScroll = $('#pending-drawer-wrap .pd-body')?.scrollTop || 0
   $('#pending-drawer-wrap')?.remove()
   if (!S.pendingDrawerOpen || !S.c) return
 
   const data = collectPendingItems()
+  const targetGroups = new Map()
+  S._pendingTargetMap = targetGroups
   const host = modal.open ? modal : document.body
   const wrap = document.createElement('div')
   wrap.id = 'pending-drawer-wrap'
   wrap.className = 'pending-drawer-wrap'
+
+  const registerTargetGroup = (cardKey, topic, targets) => {
+    const resolved = (targets || []).map((tg) => resolveLiveTarget(tg))
+    targetGroups.set(cardKey, { cardKey, topic, targets: resolved })
+    return resolved
+  }
+
+  const renderTargetChip = (cardKey, tg, idx) => {
+    const isActive = Boolean(
+      S.pendingNav && S.pendingNav.caseId === S.c?.id && S.pendingNav.cardKey === cardKey && S.pendingNav.activeIdx === idx,
+    )
+    const isMuted = tg.status === 'ignored' || tg.status === 'missing'
+    const shortTitle = (tg.title || '相关材料').length > 14 ? tg.title.slice(0, 14) + '…' : tg.title || '相关材料'
+    const pgLabel = `P${(tg.page || 0) + 1}`
+    const roleHtml = tg.role ? `<span class="pd-tg-role">${esc(tg.role)}</span>` : ''
+    const stHint = tg.status === 'ignored' ? '（已忽略）' : tg.status === 'missing' ? '（已变动）' : ''
+    const tip = [
+      `${tg.title || '相关材料'} 第 ${(tg.page || 0) + 1} 页`,
+      tg.role || '',
+      tg.snippet ? `摘录：${tg.snippet}` : '',
+      tg.precision === 'page' ? '整页查看' : '',
+      stHint,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return `<button type="button" class="pd-tg-chip${isActive ? ' is-active' : ''}${isMuted ? ' is-muted' : ''}" data-do="pdtarget:${encodeURIComponent(cardKey)}:${idx}" data-nav-card="${esc(cardKey)}" data-nav-idx="${idx}" title="${esc(tip)}"><span>${esc(shortTitle)} ${pgLabel}${esc(stHint)}</span>${roleHtml}</button>`
+  }
+
+  const renderTargetsStrip = (cardKey, resolvedTargets) => {
+    if (!resolvedTargets || resolvedTargets.length < 2) return ''
+    const maxInline = 4
+    const head = resolvedTargets.slice(0, maxInline).map((tg, i) => renderTargetChip(cardKey, tg, i)).join('')
+    const rest =
+      resolvedTargets.length > maxInline
+        ? `<details class="pd-tg-more"><summary>+${resolvedTargets.length - maxInline} 处</summary><div class="pd-tg-more-list">${resolvedTargets
+            .slice(maxInline)
+            .map((tg, i) => renderTargetChip(cardKey, tg, maxInline + i))
+            .join('')}</div></details>`
+        : ''
+    return `<div class="pd-targets" aria-label="关联原件"><span class="pd-tg-label">关联原件（${resolvedTargets.length}处）：</span>${head}${rest}</div>`
+  }
 
   const reorgHtml = data.reorgReviews.length
     ? data.reorgReviews
@@ -294,16 +505,19 @@ export function renderPendingDrawer() {
         .join('')
     : ''
 
-  const renderAuditActions = (cf, listKind, idx) => {
-    const tg0 = cf.targets?.[0]
+  const renderAuditActions = (cf, listKind, idx, cardKey, resolvedTargets) => {
+    const tg0 = resolvedTargets?.[0]
     const encId = encodeURIComponent(cf.id)
-    const jumpBtn = tg0
-      ? btn(
-          'pdjump:' + esc(tg0.doc) + ':' + (tg0.page || 0) + ':' + esc(tg0.item || '') + ':' + esc(tg0.sids?.[0] || ''),
-          '看原图',
-          'outline tiny',
-        )
-      : ''
+    const jumpBtn =
+      resolvedTargets?.length === 1 && tg0
+        ? btn(
+            'pdtarget:' + encodeURIComponent(cardKey) + ':0',
+            '看原图',
+            'outline tiny',
+            false,
+            `查看《${tg0.title || '相关材料'}》第 ${(tg0.page || 0) + 1} 页原图`,
+          )
+        : ''
     const issueBtn = btn('openissuesfor:' + listKind + ':' + idx, '去争点处理', 'plain tiny')
     if (cf.source !== 'audit' || !String(cf.id || '').startsWith('AUD-')) {
       return `${jumpBtn}${issueBtn}${btn('quickgap:conflict:' + idx, '加入补证', 'text tiny')}`
@@ -325,6 +539,8 @@ export function renderPendingDrawer() {
   const conflictHtml = data.conflicts.length
     ? data.conflicts
         .map((cf, i) => {
+          const cardKey = `conflict:${cf.id || i}`
+          const resolvedTgs = registerTargetGroup(cardKey, cf.topic, cf.targets || [])
           const tagHtml = cf.stale
             ? '<span class="f-tag danger">原文已变·重开</span>'
             : cf.state === 'deferred'
@@ -335,8 +551,9 @@ export function renderPendingDrawer() {
           return `<div class="pd-card">
             <div class="pd-card-top"><strong>${esc(cf.topic)}</strong>${tagHtml}</div>
             <p>${esc(cf.text)}${cf.staleReason ? `<br><small class="muted">${esc(cf.staleReason)}</small>` : ''}</p>
+            ${renderTargetsStrip(cardKey, resolvedTgs)}
             <div class="line wrap">
-              ${renderAuditActions(cf, 'conflict', i)}
+              ${renderAuditActions(cf, 'conflict', i, cardKey, resolvedTgs)}
             </div>
           </div>`
         })
@@ -346,13 +563,16 @@ export function renderPendingDrawer() {
   const noticeHtml = (data.auditNotices || []).length
     ? `<details class="pd-heur-details"><summary>核对提示（${data.auditNotices.length} 项 · 非冲突，可核销或转补证）</summary>
         ${data.auditNotices
-          .map(
-            (nt, i) => `<div class="pd-card">
+          .map((nt, i) => {
+            const cardKey = `notice:${nt.id || i}`
+            const resolvedTgs = registerTargetGroup(cardKey, nt.topic, nt.targets || [])
+            return `<div class="pd-card">
               <div class="pd-card-top"><strong>${esc(nt.topic)}</strong><span class="f-tag ok">核对提示</span></div>
               <p>${esc(nt.text)}</p>
-              <div class="line wrap">${renderAuditActions(nt, 'notice', i)}</div>
-            </div>`,
-          )
+              ${renderTargetsStrip(cardKey, resolvedTgs)}
+              <div class="line wrap">${renderAuditActions(nt, 'notice', i, cardKey, resolvedTgs)}</div>
+            </div>`
+          })
           .join('')}
       </details>`
     : ''
@@ -361,6 +581,8 @@ export function renderPendingDrawer() {
     ? `<details class="pd-heur-details"><summary>已处置的规则提醒（${data.disposedAudits.length} 项 · 可随时撤销）</summary>
         ${data.disposedAudits
           .map((da, idx) => {
+            const cardKey = `done:${da.id || idx}`
+            const resolvedTgs = registerTargetGroup(cardKey, da.topic, da.targets || [])
             const stTag =
               da.state === 'verified'
                 ? '<span class="f-tag ok">已核相符/说明</span>'
@@ -370,7 +592,9 @@ export function renderPendingDrawer() {
             return `<div class="pd-card">
               <div class="pd-card-top"><strong>${esc(da.topic)}</strong>${stTag}</div>
               <p>${esc(da.reason || da.text)}${da.actor ? ` <small class="muted">· ${esc(da.actor)}</small>` : ''}</p>
+              ${renderTargetsStrip(cardKey, resolvedTgs)}
               <div class="line wrap">
+                ${resolvedTgs.length === 1 ? btn('pdtarget:' + encodeURIComponent(cardKey) + ':0', '看原图', 'outline tiny') : ''}
                 ${btn('openissuesfor:done:' + idx, '查看关联争点', 'plain tiny')}
                 ${btn('pdaudit:' + encodeURIComponent(da.id) + ':revert', '撤销处理', 'outline tiny')}
               </div>
@@ -463,14 +687,18 @@ export function renderPendingDrawer() {
   const chatClaimsHtml = data.chatClaims.length
     ? `<details class="pd-heur-details"><summary>聊天陈述待核（${data.chatClaims.length} 组 · 单方陈述）</summary>
         ${data.chatClaims
-          .map((cf) => {
-            const tg0 = cf.targets?.[0]
+          .map((cf, idx) => {
+            const cardKey = `chat:${cf.id || idx}`
+            const resolvedTgs = registerTargetGroup(cardKey, cf.topic.replace(/^聊天陈述 ·\s*/, ''), cf.targets || [])
             return `<div class="pd-card">
               <div class="pd-card-top"><strong>${esc(cf.topic.replace(/^聊天陈述 ·\s*/, ''))}</strong><span class="f-tag">单方陈述</span></div>
               <p>${esc(cf.text.slice(0, 120))}${cf.text.length > 120 ? '…' : ''}</p>
-              <div class="line wrap">
-                ${tg0 ? btn('pdjump:' + esc(tg0.doc) + ':' + (tg0.page || 0) + ':' + esc(tg0.item || ''), '看原图', 'outline tiny') : ''}
-              </div>
+              ${renderTargetsStrip(cardKey, resolvedTgs)}
+              ${
+                resolvedTgs.length === 1
+                  ? `<div class="line wrap">${btn('pdtarget:' + encodeURIComponent(cardKey) + ':0', '看原图', 'outline tiny')}</div>`
+                  : ''
+              }
             </div>`
           })
           .join('')}
@@ -522,6 +750,10 @@ export function renderPendingDrawer() {
     <div class="pd-backdrop" data-do="closepending"></div>`
 
   host.append(wrap)
+  if (prevScroll) {
+    const bodyEl = wrap.querySelector('.pd-body')
+    if (bodyEl) bodyEl.scrollTop = prevScroll
+  }
   // 缓存供「加入补证」读取上下文
   S._pendingCache = data
 }
@@ -559,34 +791,61 @@ Object.assign(actions, {
     if (expandRest === '1') S.expanded = true
     draw()
   },
-  pdjump: (docId, pageStr = '0', itemId = '', sid = '') => {
-    const d = byId(docId)
-    if (!d) return
-    const pg = Number(pageStr) || 0
+  pdtarget: (encCardKey, idxStr = '0') => {
+    const cardKey = decodeURIComponent(encCardKey || '')
+    const grp = S._pendingTargetMap?.get(cardKey)
+    const idx = Math.max(0, Number(idxStr) || 0)
+    const tg = grp?.targets?.[idx]
+    if (!tg) return toast('未找到该原件出处，请重新打开待核侧栏')
+    if (grp.targets.length >= 2) {
+      S.pendingNav = {
+        caseId: S.c?.id || '',
+        cardKey,
+        topic: grp.topic || '',
+        targets: grp.targets,
+        activeIdx: idx,
+      }
+    } else {
+      S.pendingNav = null
+    }
     if (matchMedia('(max-width: 820px)').matches) {
       S.pendingDrawerOpen = false
       renderPendingDrawer()
       syncPendingTriggerBtn()
     }
-    if (modal.open) close(false)
-    showWorkspace('reading')
-    select(d, pg)
-    if (itemId) {
-      const it = (d.items || []).find((x) => x.id === itemId)
-      if (it) {
-        S.tab = 0
-        S.expanded = !it.key
-        S.focus = it
-      }
-    } else if (sid) {
-      const sp = (d.spans || []).find((x) => x.id === sid)
-      if (sp) {
-        S.tab = 1
-        S.focus = sp
-      }
-    }
+    const ok = navigateToTarget(tg, { closeModal: true })
+    if (ok && S.pendingDrawerOpen) syncActiveTargetChips()
+  },
+  pdnavstep: (deltaStr = '1') => {
+    const nav = S.pendingNav
+    if (!nav || nav.caseId !== S.c?.id || !(nav.targets || []).length) return
+    const total = nav.targets.length
+    const delta = Number(deltaStr) || 1
+    const nextIdx = (nav.activeIdx + delta + total) % total
+    nav.activeIdx = nextIdx
+    const ok = navigateToTarget(nav.targets[nextIdx], { closeModal: true })
+    if (ok && S.pendingDrawerOpen) syncActiveTargetChips()
+  },
+  clearpendingnav: () => {
+    S.pendingNav = null
     draw()
-    $('.entry.on,.lineText.on')?.scrollIntoView({ block: 'center' })
+    if (S.pendingDrawerOpen) syncActiveTargetChips()
+  },
+  pdjump: (docId, pageStr = '0', itemId = '', sid = '') => {
+    if (matchMedia('(max-width: 820px)').matches) {
+      S.pendingDrawerOpen = false
+      renderPendingDrawer()
+      syncPendingTriggerBtn()
+    }
+    navigateToTarget(
+      {
+        doc: docId,
+        page: Number(pageStr) || 0,
+        item: itemId || '',
+        sids: sid ? [sid] : [],
+      },
+      { closeModal: true },
+    )
   },
   pddedup: async (pk) => {
     if (matchMedia('(max-width: 820px)').matches) {
