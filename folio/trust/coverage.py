@@ -100,42 +100,31 @@ def _coverage_path(case_dir):
 
 
 def load_actions(case_dir):
-    if not case_dir:
+    def _empty():
         return dict(
             schema=SCHEMA_VERSION,
             actions={},
+            issue_links={},
             counter_checks={},
             row_verifications={},
             issue_overrides={},
             issue_slot_na={},
             history=[],
         )
+
+    if not case_dir:
+        return _empty()
     p = _coverage_path(case_dir)
     if not p.exists():
-        return dict(
-            schema=SCHEMA_VERSION,
-            actions={},
-            counter_checks={},
-            row_verifications={},
-            issue_overrides={},
-            issue_slot_na={},
-            history=[],
-        )
+        return _empty()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return dict(
-                schema=SCHEMA_VERSION,
-                actions={},
-                counter_checks={},
-                row_verifications={},
-                issue_overrides={},
-                issue_slot_na={},
-                history=[],
-            )
+            return _empty()
         return dict(
             schema=data.get("schema") or SCHEMA_VERSION,
             actions=dict(data.get("actions") or {}),
+            issue_links=dict(data.get("issue_links") or {}),
             counter_checks=dict(data.get("counter_checks") or {}),
             row_verifications=dict(data.get("row_verifications") or {}),
             issue_overrides=dict(data.get("issue_overrides") or {}),
@@ -143,15 +132,7 @@ def load_actions(case_dir):
             history=list(data.get("history") or []),
         )
     except (OSError, ValueError):
-        return dict(
-            schema=SCHEMA_VERSION,
-            actions={},
-            counter_checks={},
-            row_verifications={},
-            issue_overrides={},
-            issue_slot_na={},
-            history=[],
-        )
+        return _empty()
 
 
 def save_actions(case_dir, data):
@@ -237,6 +218,7 @@ def build_coverage_ledger(
     if actions_state is None:
         actions_state = load_actions(case_dir)
     saved_actions = actions_state.get("actions") or {}
+    saved_issue_links = actions_state.get("issue_links") or {}
 
     # 获取当前排除池文档（含目录显式忽略件；模型自动建议的重复件绝不自动销账）
     excluded_doc_ids = {d["id"] for d in docs if d.get("ignored")}
@@ -586,12 +568,17 @@ def build_coverage_ledger(
                             extra=dict(span_text=stext),
                         )
 
-    # --- 叠加人工处置与版本失效（reviewed_rev 不匹配即 stale，绝不错误继承旧已核；支持按物理 src 跨拆并回配）---
+    # --- 叠加人工处置与版本失效（关联争点 issue_links 独立于销账处置，绝不因关联争点就消掉未核异常）---
     by_src_action = {}
     for act_val in saved_actions.values():
         if isinstance(act_val, dict) and act_val.get("src") and act_val.get("kind") and act_val.get("reviewed_rev"):
             sk = (str(act_val["kind"]), tuple(act_val["src"]), str(act_val.get("sid") or ""))
             by_src_action[sk] = act_val
+    by_src_link = {}
+    for lnk_val in saved_issue_links.values():
+        if isinstance(lnk_val, dict) and lnk_val.get("src") and lnk_val.get("kind") and lnk_val.get("issue_id"):
+            sk = (str(lnk_val["kind"]), tuple(lnk_val["src"]), str(lnk_val.get("sid") or ""))
+            by_src_link[sk] = lnk_val
     active_exceptions = []
     resolved_exceptions = []
     for item in raw_exceptions:
@@ -601,11 +588,20 @@ def build_coverage_ledger(
             cand = by_src_action.get(sk)
             if isinstance(cand, dict) and cand.get("reviewed_rev") == item["content_rev"]:
                 act = cand
-        if isinstance(act, dict) and act.get("action") in ("confirm_irrelevant", "link_issue", "ocr_reviewed"):
+        lnk = saved_issue_links.get(item["key"])
+        if lnk is None and item.get("src"):
+            sk = (str(item["kind"]), tuple(item["src"]), str(item.get("sid") or ""))
+            lnk = by_src_link.get(sk)
+        # 兼容历史版本将 link_issue 存在 actions 里的记录：提炼为 linked_issue_id，但绝不当作已完成核对销账
+        linked_issue_id = str((lnk or {}).get("issue_id") or "").strip()
+        if not linked_issue_id and isinstance(act, dict) and act.get("action") == "link_issue":
+            linked_issue_id = str(act.get("issue_id") or "").strip()
+        enriched_item = {**item, "linked_issue_id": linked_issue_id}
+        if isinstance(act, dict) and act.get("action") in ("confirm_irrelevant", "ocr_reviewed"):
             if act.get("reviewed_rev") == item["content_rev"]:
                 resolved_exceptions.append(
                     {
-                        **item,
+                        **enriched_item,
                         "status": "resolved",
                         "stale": False,
                         "disposition": act,
@@ -614,7 +610,7 @@ def build_coverage_ledger(
             else:
                 active_exceptions.append(
                     {
-                        **item,
+                        **enriched_item,
                         "status": "stale",
                         "stale": True,
                         "stale_reason": "底层 OCR 原文、识别读数或关联内容已变动，原人工处置已失效，请重新核对。",
@@ -624,7 +620,7 @@ def build_coverage_ledger(
         else:
             active_exceptions.append(
                 {
-                    **item,
+                    **enriched_item,
                     "status": "pending",
                     "stale": False,
                     "disposition": act if isinstance(act, dict) else None,
@@ -716,10 +712,14 @@ def apply_coverage_action(case, body, *, case_dir=None, actions_state=None):
             raise ValueError(f"未找到争点行: {row_id}")
         if stage in ("source_verified", "adopted") and target_row.get("status") == "pending_dedup":
             raise ValueError("疑似重复凭证尚未完成归并裁决，不能跳过直接核定")
+        if stage == "adopted" and target_row.get("status") == "pending_allocation":
+            raise ValueError("款项尚未完成跨合同归属分配，不能直接标记为律师采信")
         if stage == "adopted" and target_row.get("fact_kind") == "stmt_only":
             raise ValueError("单方陈述仅支持标记「已核对原文」，严禁直接升级为客观「律师采信」")
         if stage == "adopted" and target_row.get("fact_kind") == "est":
             raise ValueError("试算推定值（est）须结合依据单独核定，不支持直接标为客观采信")
+        if stage == "adopted" and not target_row.get("source_verified"):
+            raise ValueError("请先核对原文并标记「已核对原文」，再升级为「律师采信」")
         rec = dict(
             row_id=row_id,
             stage=stage,
@@ -865,8 +865,26 @@ def apply_coverage_action(case, body, *, case_dir=None, actions_state=None):
         tbl = drafts.build_issue_table(case, case_dir=case_dir)
         if not issue_id or issue_id not in {g["issue_id"] for g in tbl["issues"]}:
             raise ValueError("请选择本案已有的争点")
+        now = datetime.now().isoformat(timespec="seconds")
+        link_rec = dict(
+            key=key,
+            kind=target.get("kind") or "",
+            sid=target.get("sid") or "",
+            issue_id=issue_id,
+            reason=reason or f"已关联争点 {issue_id}",
+            at=now,
+        )
+        if target.get("src"):
+            link_rec["src"] = list(target["src"])
+        state.setdefault("issue_links", {})[key] = link_rec
+        state.setdefault("history", []).append(dict(action="link_issue", **link_rec))
+        if case_dir:
+            save_actions(case_dir, state)
+        return build_coverage_ledger(case, case_dir=case_dir, actions_state=state)
     if action == "ocr_reviewed" and target["kind"] not in {"ocr_divergence", "ocr_low_confidence", "ocr_blind_region"}:
         raise ValueError("仅识别差异、模糊字迹或盲区可标记已核原图")
+    if body.get("expected_rev") and str(body.get("expected_rev")) != str(target["content_rev"]):
+        raise ValueError("该异常对应的原文已变动，请刷新后再核对")
     now = datetime.now().isoformat(timespec="seconds")
     record = dict(
         key=key,
@@ -875,7 +893,7 @@ def apply_coverage_action(case, body, *, case_dir=None, actions_state=None):
         action=action,
         reviewed_rev=target["content_rev"],
         reason=reason,
-        issue_id=issue_id,
+        issue_id=issue_id or target.get("linked_issue_id") or "",
         at=now,
     )
     if target.get("src"):

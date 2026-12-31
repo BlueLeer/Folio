@@ -169,11 +169,15 @@ def extract_vouchers_and_obligations(case, state=None):
             f_stmt = bool(f.get("stmt_only"))
             recs = f.get("recs") or []
 
-            # 约定条款（agr）带金额 → 合同/订单应付义务基线（排除目录已忽略材料）
+            # 约定条款（agr）带金额 → 合同/订单应付义务基线（排除目录已忽略材料与纯单方聊天陈述）
             if fstate == "agr":
+                if f_stmt:
+                    continue
                 amt_recs = [
                     r for r in recs
-                    if r.get("amt") is not None and not (docs_by_id.get(r.get("d") or "") or {}).get("ignored")
+                    if r.get("amt") is not None
+                    and not r.get("stmt")
+                    and not (docs_by_id.get(r.get("d") or "") or {}).get("ignored")
                 ]
                 if amt_recs:
                     r0 = amt_recs[0]

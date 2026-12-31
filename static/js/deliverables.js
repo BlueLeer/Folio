@@ -332,9 +332,16 @@ export function renderDeliverablesModal() {
         let badge = ''
         let auditOps = ''
         if (x.source === 'case_facts') {
+          const decSt = x.decision_status || ''
+          const activeLbl =
+            decSt === 'confirmed'
+              ? '已核知晓'
+              : decSt === 'dismissed'
+                ? '已标暂忽略'
+                : `已采用：${esc(x.chosen_label || '已确认')}`
           badge =
             x.state === 'active'
-              ? `<span class="f-tag ok">已采用：${esc(x.chosen_label || '已确认')}</span>`
+              ? `<span class="f-tag ok">${activeLbl}</span>`
               : x.stale
                 ? '<span class="f-tag danger">原选择过期需复核</span>'
                 : '<span class="f-tag warn">待处理</span>'

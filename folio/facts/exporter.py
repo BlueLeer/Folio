@@ -315,7 +315,15 @@ def build_delivery_model(case, *, _dv=None, _doc_revs=None):
             dec = t.get("decision")
             if dec and dec.get("state") == "active":
                 has_active_decision = True
-                status_bits.append(f"律师已采信({dec.get('chosen_label') or dec.get('status')})")
+                dec_st = str(dec.get("status") or "")
+                if dec_st == "adopted":
+                    status_bits.append(f"律师已采信({dec.get('chosen_label') or dec_st})")
+                elif dec_st == "confirmed":
+                    status_bits.append("律师已核知晓")
+                elif dec_st == "dismissed":
+                    status_bits.append("律师已标暂忽略")
+                else:
+                    status_bits.append(f"已处置({dec.get('chosen_label') or dec_st})")
             elif dec and dec.get("stale"):
                 status_bits.append("原选择过期需复核")
             else:

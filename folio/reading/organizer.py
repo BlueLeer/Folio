@@ -31,6 +31,7 @@ from folio.reading import reading
 CLI_SPECS = (
     ("cli:antigravity", "Antigravity (agy)", "agy", "沙箱模式（--sandbox；复用本机登录态，请开启脱敏）"),
     ("cli:codex", "Codex (GPT)", "codex", "只读沙箱（禁搜索/MCP；复用本机登录态，请开启脱敏）"),
+    ("cli:claude", "Claude Code", "claude", "无工具纯推理（--tools '' + 禁 MCP；复用本机登录态，请开启脱敏）"),
     ("cli:codebuddy", "CodeBuddy", "codebuddy", "无工具纯推理（--tools '' + 禁 MCP；请开启脱敏）"),
 )
 
@@ -1169,8 +1170,10 @@ def _call_local_cli(
     abort_check=None,
     desensitized=True,
     doc_count=0,
+    purpose="catalog_organize_plan",
+    json_extractor=None,
 ):
-    """统一调用本机 CLI（agy / codex / codebuddy）执行只读/禁工具规划推理，并全周期记录零正文审计日志。"""
+    """统一调用本机 CLI（agy / codex / claude / codebuddy）执行只读/禁工具规划推理，并全周期记录零正文审计日志。"""
     spec = next((s for s in CLI_SPECS if s[0] == engine), None)
     if not spec:
         raise ValueError(f"不支持的本机 CLI 引擎：{engine}")
@@ -1192,7 +1195,7 @@ def _call_local_cli(
             call_id=call_id,
             phase="start",
             at=datetime.now().isoformat(timespec="seconds"),
-            purpose="catalog_organize_plan",
+            purpose=purpose,
             engine=engine,
             isolation=iso_note,
             desensitized=bool(desensitized),
@@ -1278,6 +1281,42 @@ def _call_local_cli(
                         status = "cli_error"
                         raise ValueError(f"{label} 返回错误，未能生成整理提案")
                     answer = str(wrapper.get("response") or proc.stdout or "")
+                elif engine == "cli:claude":
+                    cmd = [
+                        exe,
+                        "-p",
+                        "--output-format",
+                        "json",
+                        "--tools",
+                        "",
+                        "--strict-mcp-config",
+                        "--mcp-config",
+                        '{"mcpServers":{}}',
+                        "--permission-mode",
+                        "dontAsk",
+                    ]
+                    proc = subprocess.run(
+                        cmd,
+                        input=prompt_text,
+                        text=True,
+                        capture_output=True,
+                        cwd=tmpdir,
+                        env=env,
+                        timeout=timeout,
+                    )
+                    returncode = proc.returncode
+                    if returncode != 0:
+                        status = "cli_error"
+                        raise ValueError(f"{label} 执行失败（退出码 {returncode}），请确认登录状态后重试")
+                    objs = _decode_all_json_objects(proc.stdout or "")
+                    wrapper = next(
+                        (o for o in reversed(objs) if o.get("type") == "result" or "result" in o),
+                        {},
+                    )
+                    if wrapper.get("is_error") or not wrapper.get("result"):
+                        status = "cli_error"
+                        raise ValueError(f"{label} 返回错误或结果为空，请确认登录状态后重试")
+                    answer = str(wrapper.get("result") or "")
                 elif engine == "cli:codebuddy":
                     cmd = [
                         exe,
@@ -1323,10 +1362,11 @@ def _call_local_cli(
                 raise ValueError(f"无法启动 {label}，请检查本机安装状态") from e
 
         try:
-            obj = _extract_plan_json(answer)
+            extractor = json_extractor or _extract_plan_json
+            obj = extractor(answer)
         except ValueError as e:
             status = "parse_error"
-            raise ValueError(f"{label} 返回结果未包含符合结构的 JSON 提案，请重试或切换引擎") from e
+            raise ValueError(f"{label} 返回结果未包含符合结构的 JSON，请重试或切换引擎") from e
 
         status = "ok"
         elapsed = round(time.monotonic() - t0, 2)
@@ -1338,7 +1378,7 @@ def _call_local_cli(
                 call_id=call_id,
                 phase="end",
                 at=datetime.now().isoformat(timespec="seconds"),
-                purpose="catalog_organize_plan",
+                purpose=purpose,
                 engine=engine,
                 desensitized=bool(desensitized),
                 doc_count=int(doc_count),

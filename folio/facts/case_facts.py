@@ -374,17 +374,16 @@ def _validate_single_rec(doc, doc_full_text, rr, fid, warnings):
         except ValueError:
             warnings.append(f"{fid} ({did}): 金额 {rr['amt']} 非法，已剔除")
 
-    is_stmt = rr.get("stmt")
-    if is_stmt is None:
-        pg_idx = int(loc_hit["page"] or 0)
-        refs = doc.get("refs") or []
-        per_pg = doc.get("profiles") or {}
-        eff_prof = doc.get("profile")
-        if 0 <= pg_idx < len(refs) and isinstance(refs[pg_idx], (list, tuple)) and len(refs[pg_idx]) >= 2:
-            rk = f"{refs[pg_idx][0]}/{refs[pg_idx][1]}"
-            if rk in per_pg and per_pg[rk] is not None:
-                eff_prof = per_pg[rk]
-        is_stmt = eff_prof in ("chat", "sms")
+    pg_idx = int(loc_hit["page"] or 0)
+    refs = doc.get("refs") or []
+    per_pg = doc.get("profiles") or {}
+    eff_prof = doc.get("profile")
+    if 0 <= pg_idx < len(refs) and isinstance(refs[pg_idx], (list, tuple)) and len(refs[pg_idx]) >= 2:
+        rk = f"{refs[pg_idx][0]}/{refs[pg_idx][1]}"
+        if rk in per_pg and per_pg[rk] is not None:
+            eff_prof = per_pg[rk]
+    # 聊天/短信单方陈述硬守卫：即便外部模型显式填 stmt=false，单页属 chat/sms 时仍强制记为单方陈述
+    is_stmt = bool(rr.get("stmt")) or (eff_prof in ("chat", "sms"))
 
     rec_src = doc_refs.page_src_ref(doc, loc_hit["page"])
     rec_out = dict(

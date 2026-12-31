@@ -21,7 +21,9 @@ import json
 import re
 
 from folio.core import config as core
+from folio.core import doc_refs
 from folio.deliverables import issue_templates
+from folio.reading import chat_summary
 from folio.trust import coverage
 from folio.trust import ledger
 from folio.trust import scope_guard
@@ -354,7 +356,8 @@ def _resolve_row_verification(
         underlying_sv = _refs_underlying_human_verified(case, docs_by_id, confirmed_pairs, support_refs)
 
     source_verified = bool((rv_active and saved_rv["stage"] in ("source_verified", "adopted")) or underlying_sv)
-    lawyer_adopted = False if is_stmt else bool((rv_active and saved_rv["stage"] == "adopted") or has_active_adopt)
+    # 单方陈述（stmt_only）与试算推定值（est）均绝不允许升级为客观「律师采信」
+    lawyer_adopted = False if (is_stmt or fact_kind == "est") else bool((rv_active and saved_rv["stage"] == "adopted") or has_active_adopt)
 
     if rv_stale or base_blocker == "stale":
         stage = "stale"
@@ -413,6 +416,319 @@ def _resolve_row_verification(
         verification_label=vlabel,
         verification_rev=ver_rev,
     )
+
+
+_GLOBAL_ONLY_AUDIT_RULES = {"id_ocr_anomaly", "patient_name_check", "photo_contract_group"}
+_REAL_COUNTER_KINDS = {"decision_conflict", "unabsorbed_qualifier", "verify", "recheck"}
+
+
+def _build_pending_pool_and_bind(case, base, rows, active_issues, issue_titles, ref_idx):
+    """基于 build_shared_base 单次结果构造全案唯一待核事项池，并按物理锚点生成争点归属引用（跨争点只计 1 次）。"""
+    valid_issue_ids = {iid for iid, _ in active_issues}
+    order_rank = {iid: idx for idx, (iid, _) in enumerate(active_issues)}
+    catch_alls = {"G-99", "I-99", "L-99"}
+
+    fact_to_issues = {}
+    sid_to_issues = {}
+    doc_page_to_issues = {}
+    for r in rows:
+        iid = r.get("issue_id") or ""
+        if iid not in valid_issue_ids:
+            continue
+        fid = str(r.get("fact_id") or "").strip()
+        if fid:
+            fact_to_issues.setdefault(fid, set()).add(iid)
+        for sr in r.get("support_refs") or []:
+            did = str(sr.get("doc") or "").strip()
+            pg = int(sr.get("page") or 0)
+            if did:
+                doc_page_to_issues.setdefault((did, pg), set()).add(iid)
+            for sid in sr.get("sids") or []:
+                if sid:
+                    sid_to_issues.setdefault(str(sid), set()).add(iid)
+
+    def _sort_issues(iid_set):
+        clean = [x for x in iid_set if x in valid_issue_ids]
+        substantive = [x for x in clean if x not in catch_alls]
+        picked = substantive or clean
+        return sorted(set(picked), key=lambda x: order_rank.get(x, 999))
+
+    def _bind_issue_scope(*, linked_issue_id="", fact_id="", rule_id="", kind="", targets=()):
+        if linked_issue_id and linked_issue_id in valid_issue_ids:
+            return "issue", linked_issue_id, [linked_issue_id], "manual_link"
+        if rule_id in _GLOBAL_ONLY_AUDIT_RULES or kind in ("doc_truncated", "reorg_review", "unmatched_decision"):
+            return "global", "", [], "global_rule"
+        if fact_id and fact_to_issues.get(fact_id):
+            iids = _sort_issues(fact_to_issues[fact_id])
+            if len(iids) == 1:
+                return "issue", iids[0], iids, "fact"
+            if len(iids) >= 2:
+                return "cross_issue", "", iids, "fact"
+        hit_issues = set()
+        for tg in targets or ():
+            res = doc_refs.resolve_target(ref_idx, tg)
+            if not res or res.get("status") not in ("active", "ignored"):
+                continue
+            tg_hits = set()
+            for sid in res.get("sids") or []:
+                tg_hits.update(sid_to_issues.get(str(sid), ()))
+            if not tg_hits:
+                tg_hits.update(doc_page_to_issues.get((res["doc"], int(res.get("page") or 0)), ()))
+            hit_issues.update(tg_hits)
+        iids = _sort_issues(hit_issues)
+        if len(iids) == 1:
+            return "issue", iids[0], iids, "target_anchor"
+        if len(iids) >= 2:
+            return "cross_issue", "", iids, "target_anchor"
+        return "global", "", [], "unmatched"
+
+    pool = []
+    seen_ids = set()
+    seen_high_read = set()
+
+    def _push(entry):
+        bid = entry["blocker_id"]
+        if bid in seen_ids:
+            return
+        seen_ids.add(bid)
+        scope, primary_iid, rel_iids, bsrc = _bind_issue_scope(
+            linked_issue_id=entry.get("linked_issue_id") or "",
+            fact_id=entry.get("fact_id") or "",
+            rule_id=entry.get("rule_id") or "",
+            kind=entry.get("kind") or "",
+            targets=entry.get("targets") or [],
+        )
+        entry["scope"] = scope
+        entry["primary_issue_id"] = primary_iid
+        entry["related_issue_ids"] = rel_iids
+        entry["related_issue_titles"] = [issue_titles.get(x, x) for x in rel_iids]
+        entry["binding_source"] = bsrc
+        entry["is_cross_issue"] = scope == "cross_issue"
+        pool.append(entry)
+
+    # 1) 重整人工成果失效/未匹配差异（全局高优）
+    for rev in case.get("reorg_manual_review") or []:
+        if not isinstance(rev, dict) or rev.get("resolved"):
+            continue
+        rid = str(rev.get("review_id") or "")
+        tgs = (
+            doc_refs.project_targets(
+                ref_idx,
+                [dict(doc=rev.get("doc") or "", page=int(rev.get("page") or 0), item=rev.get("item_id") or "", title=rev.get("doc_title") or "")],
+            )
+            if rev.get("doc")
+            else []
+        )
+        _push(
+            dict(
+                blocker_id=f"REORG:{rid}",
+                source="reorg",
+                kind="reorg_review",
+                rule_id="reorg_manual_review",
+                priority="high",
+                state=rev.get("status") or "invalidated",
+                stale=rev.get("status") == "invalidated",
+                topic=f"{rev.get('op_label') or '人工成果'} · {rev.get('doc_title') or '全卷'}",
+                text=rev.get("reason") or "",
+                targets=tgs,
+                review_id=rid,
+            )
+        )
+
+    # 2) case_facts 跨材料冲突（来自 base["dv"]）+ 未匹配历史裁决
+    dv = base.get("dv") or {}
+    for t in dv.get("targets") or []:
+        dec = t.get("decision")
+        if dec and dec.get("state") == "active":
+            continue
+        tgs = doc_refs.project_targets(
+            ref_idx,
+            t.get("targets")
+            or [
+                dict(doc=o["doc"], page=o.get("page", 0), item=o.get("item", ""), sids=o.get("sids") or [], regions=o.get("regions") or [], title=o.get("doc_title") or o["doc"])
+                for o in (t.get("options") or [])
+            ],
+        )
+        _push(
+            dict(
+                blocker_id=f"DEC:{t['target_key']}",
+                source="decision",
+                kind=t.get("kind") or "conflict",
+                rule_id=t.get("kind") or "decision_conflict",
+                priority="high",
+                state="stale" if (dec and dec.get("stale")) else "pending",
+                stale=bool(dec and dec.get("stale")),
+                stale_reason=(dec or {}).get("stale_reason") or "",
+                fact_id=t.get("fact_id") or "",
+                target_key=t["target_key"],
+                fingerprint=t.get("fingerprint") or "",
+                topic=t.get("topic") or "跨材料分歧待核",
+                text=t.get("text") or "",
+                targets=tgs,
+            )
+        )
+    for u in dv.get("unmatched") or []:
+        did = str(u.get("decision_id") or "")
+        _push(
+            dict(
+                blocker_id=f"UNMATCHED:{did}",
+                source="decision",
+                kind="unmatched_decision",
+                rule_id="unmatched_decision",
+                priority="high",
+                state="unmatched",
+                stale=True,
+                topic=f"未匹配历史裁决 · {u.get('topic') or did}",
+                text=u.get("stale_reason") or "历史裁决未能匹配当前事实，请人工复核。",
+                targets=[],
+            )
+        )
+
+    # 3) 规则型跨材料待核提醒（复用 base["ib"]["audit_items"]，绝不重复调 reconcile_audit_checks）
+    for a in (base.get("ib") or {}).get("audit_items") or []:
+        if not a.get("is_unhandled"):
+            continue
+        _push(
+            dict(
+                blocker_id=f"AUD:{a['id']}",
+                source="audit",
+                kind=a.get("kind") or "audit",
+                rule_id=a.get("rule_id") or "",
+                priority="high" if (a.get("stale") or a.get("is_identity_anomaly")) else "normal",
+                state=a.get("state") or "pending",
+                stale=bool(a.get("stale")),
+                stale_reason=a.get("stale_reason") or "",
+                audit_id=a["id"],
+                fingerprint=a.get("fingerprint") or "",
+                topic=a.get("topic") or "规则提醒",
+                text=a.get("text") or "",
+                targets=a.get("targets") or [],
+            )
+        )
+
+    # 4) 疑似同笔待核凭证对（来自 base["led"]）
+    led = base.get("led") or {}
+    v_by_id = {v["voucher_id"]: v for v in (led.get("transaction_refs") or [])}
+    for cand in led.get("duplicate_candidates") or []:
+        if cand.get("status") != "pending":
+            continue
+        cand_tgs = []
+        for vid in cand.get("vouchers") or []:
+            vr = v_by_id.get(vid)
+            if vr and vr.get("doc"):
+                cand_tgs.append(
+                    dict(
+                        doc=vr["doc"],
+                        page=int(vr.get("page") or 0),
+                        sids=list(vr.get("sids") or []),
+                        regions=list(vr.get("regions") or []),
+                        title=vr.get("doc_title") or vr["doc"],
+                        role="疑似同笔凭证",
+                    )
+                )
+        _push(
+            dict(
+                blocker_id=f"DEDUP:{cand['pair_key']}",
+                source="ledger",
+                kind="duplicate_candidate",
+                rule_id="duplicate_voucher_pair",
+                priority="high",
+                state="pending",
+                stale=False,
+                pair_key=cand["pair_key"],
+                topic=f"疑似同笔凭证 · {cand.get('amount_yuan', '')} 元",
+                text=cand.get("reason") or "",
+                targets=doc_refs.project_targets(ref_idx, cand_tgs),
+            )
+        )
+
+    # 5) 高优结构性原图待辨异常（来自 base["cov"]，不含常规低置信度字迹碎片；保留人工 linked_issue_id）
+    for ex in (base.get("cov") or {}).get("exceptions") or []:
+        if ex.get("source_layer") != "structural" or ex.get("kind") == "ocr_low_confidence":
+            continue
+        sig = (ex.get("doc") or "", int(ex.get("page") or 0), ex.get("sid") or ex.get("key") or "")
+        seen_high_read.add(sig)
+        tg_list = doc_refs.project_targets(
+            ref_idx,
+            [
+                dict(
+                    doc=ex.get("doc") or "",
+                    page=int(ex.get("page") or 0),
+                    sids=[ex["sid"]] if ex.get("sid") and ex.get("kind") != "ocr_blind_region" else [],
+                    regions=[ex["box"]] if ex.get("box") else [],
+                    src=ex.get("src"),
+                    title=ex.get("doc_title") or ex.get("doc") or "",
+                )
+            ],
+        )
+        _push(
+            dict(
+                blocker_id=f"COV:{ex['key']}",
+                source="coverage",
+                kind=ex.get("kind") or "coverage",
+                rule_id=ex.get("kind") or "coverage",
+                priority=ex.get("priority") or "high",
+                state="stale" if ex.get("stale") else "pending",
+                stale=bool(ex.get("stale")),
+                stale_reason=ex.get("stale_reason") or "",
+                coverage_key=ex["key"],
+                content_rev=ex.get("content_rev") or "",
+                linked_issue_id=ex.get("linked_issue_id") or "",
+                topic=ex.get("title") or "原图待辨",
+                text=ex.get("detail") or "",
+                targets=tg_list,
+            )
+        )
+
+    # 6) 材料级律师主动留疑 / 原文待辨 / 原文变动复核（绝不被低置信度抵消）
+    for d in case.get("docs") or []:
+        if d.get("ignored"):
+            continue
+        did = d["id"]
+        for it in d.get("items") or []:
+            if not it.get("verify") and it.get("status") != "doubtful" and not it.get("recheck"):
+                continue
+            pg_i = int(it.get("page") or 0)
+            sig = (did, pg_i, it.get("sid") or it.get("id") or "")
+            if sig in seen_high_read:
+                continue
+            seen_high_read.add(sig)
+            tg = doc_refs.make_target(ref_idx, d, item=it)
+            lbl = "主动留疑" if it.get("status") == "doubtful" else ("原文已改待复核" if it.get("recheck") else "原文待辨")
+            _push(
+                dict(
+                    blocker_id=f"ITEM:{did}:{it['id']}",
+                    source="item",
+                    kind="item_doubtful" if it.get("status") == "doubtful" else "item_verify",
+                    rule_id="item_review",
+                    priority="high",
+                    state="stale" if it.get("recheck") else "pending",
+                    stale=bool(it.get("recheck")),
+                    topic=f"{lbl} · {ref_idx.doc_label(d)} · {it.get('title') or '摘录'}",
+                    text=it.get("verify") or it.get("reorg_notice") or str(it.get("text") or "")[:120],
+                    targets=[tg] if tg else [],
+                )
+            )
+
+    by_issue = {iid: [] for iid, _ in active_issues}
+    global_blockers = []
+    for b in pool:
+        if b["scope"] == "global":
+            global_blockers.append(b)
+        else:
+            for iid in b["related_issue_ids"]:
+                if iid in by_issue:
+                    by_issue[iid].append(b)
+
+    pending_summary = dict(
+        total_unique=len(pool),
+        issue_bound_unique=sum(1 for b in pool if b["scope"] == "issue"),
+        cross_issue_unique=sum(1 for b in pool if b["scope"] == "cross_issue"),
+        global_unique=len(global_blockers),
+        reorg_reviews=sum(1 for b in pool if b["source"] == "reorg"),
+        by_issue={iid: len(lst) for iid, lst in by_issue.items()},
+    )
+    return pool, by_issue, global_blockers, pending_summary
 
 
 def build_issue_table(case, *, case_dir=None, _base=None):
@@ -674,6 +990,9 @@ def build_issue_table(case, *, case_dir=None, _base=None):
             )
         )
 
+    chat_collapsed_items = 0
+    chat_grouped_rows = 0
+
     # 3) 来自 case_facts 的非交易命题（合同价款/交付签收/其他事实）
     if snap_int["facts"]:
         for f in snap_int["facts"]:
@@ -777,10 +1096,13 @@ def build_issue_table(case, *, case_dir=None, _base=None):
             )
     else:
         # 纯本地离线兜底（无 case_facts 时从有效材料的 items 填充争点表，严格跳过已忽略材料）
+        # 降噪原则：人工置顶/编辑/确认/存疑/复核条目 100% 保留单行；大批自动提取的聊天记录按会话/材料折叠，避免 300+ 碎消息淹没主表
+        pending_chat_docs = {}
         for d in case.get("docs") or []:
             if d.get("ignored"):
                 continue
             did = d["id"]
+            is_chat_doc = d.get("profile") in ("chat", "sms")
             for it in d.get("items") or []:
                 if not it.get("key") and it.get("status") == "pending":
                     continue
@@ -788,10 +1110,19 @@ def build_issue_table(case, *, case_dir=None, _base=None):
                     continue  # 已由 ledger 交易行承载
                 if not it.get("pinned") and it.get("status") == "pending" and _is_boilerplate_issue_item(it.get("title"), it.get("text")):
                     continue
+                is_manual_or_flagged = bool(
+                    it.get("pinned")
+                    or it.get("edited")
+                    or it.get("status") in ("confirmed", "doubtful")
+                    or it.get("verify")
+                    or it.get("recheck")
+                )
+                if is_chat_doc and not is_manual_or_flagged:
+                    pending_chat_docs.setdefault(did, []).append((d, it))
+                    continue
                 fake_f = dict(state="occ", t="other", title=f"{it.get('title') or ''} {str(it.get('text') or '')[:80]}")
                 issue_id = _classify_fact_issue(fake_f, issue_titles, template_id=catalog_source)
-                is_stmt = d.get("profile") in ("chat", "sms")
-                fkind = "stmt_only" if is_stmt else "occ"
+                fkind = "stmt_only" if is_chat_doc else "occ"
                 sids = list(it.get("sids") or ([it["sid"]] if it.get("sid") else []))
                 regs = list(it.get("regions") or ([it["box"]] if it.get("box") else []))
                 sref = _build_source_ref_with_context(docs_by_id, did, it.get("page", 0), sids, regs, it.get("text") or "")
@@ -829,6 +1160,144 @@ def build_issue_table(case, *, case_dir=None, _base=None):
                         **ver_info,
                     )
                 )
+
+        # 折叠大批自动提取的聊天记录：优先复用 chat_claims 按话题归组；未覆盖且 >=3 条的聊天文档按材料折叠为 1 行
+        if pending_chat_docs:
+            covered_chat_dids = set()
+            for cl_idx, cl in enumerate(chat_summary.audit_claims(case), 1):
+                anchors = [a for a in (cl.get("anchors") or []) if a.get("doc") in pending_chat_docs]
+                if not anchors:
+                    continue
+                for a in anchors:
+                    covered_chat_dids.add(a["doc"])
+                cl_refs = [
+                    _build_source_ref_with_context(
+                        docs_by_id,
+                        a["doc"],
+                        int(a.get("page") or 0),
+                        list(a.get("sids") or []),
+                        list(a.get("regions") or []),
+                        a.get("quote") or cl.get("text") or "",
+                    )
+                    for a in anchors[:8]
+                ]
+                conv_prefix = (cl["conversation_title"] + " · ") if cl.get("show_conv") else ""
+                cl_prop = f"{conv_prefix}{cl.get('topic') or '沟通线索'}：{str(cl.get('text') or '')[:85]}".strip("：")
+                fake_f = dict(state="occ", t="comm", title=cl_prop)
+                issue_id = _classify_fact_issue(fake_f, issue_titles, template_id=catalog_source)
+                cl_row_id = f"ROW-CHAT-CLAIM-{cl.get('id') or cl_idx}"
+                ver_info = _resolve_row_verification(
+                    case,
+                    docs_by_id,
+                    confirmed_pairs,
+                    row_verifications,
+                    row_id=cl_row_id,
+                    support_refs=cl_refs,
+                    proposition=cl_prop,
+                    fact_kind="stmt_only",
+                    base_blocker="",
+                )
+                rows.append(
+                    dict(
+                        row_id=cl_row_id,
+                        issue_id=issue_id,
+                        issue_title=issue_titles[issue_id],
+                        proposition=cl_prop,
+                        fact_kind="stmt_only",
+                        fact_kind_label=_kind_label("stmt_only"),
+                        support_refs=cl_refs,
+                        counter_items=[],
+                        **ver_info,
+                    )
+                )
+                chat_grouped_rows += 1
+            for cdid in covered_chat_dids:
+                chat_collapsed_items += len(pending_chat_docs.get(cdid) or [])
+
+            for did, pairs in pending_chat_docs.items():
+                if did in covered_chat_dids:
+                    continue
+                if len(pairs) <= 2:
+                    for d, it in pairs:
+                        fake_f = dict(state="occ", t="other", title=f"{it.get('title') or ''} {str(it.get('text') or '')[:80]}")
+                        issue_id = _classify_fact_issue(fake_f, issue_titles, template_id=catalog_source)
+                        sids = list(it.get("sids") or ([it["sid"]] if it.get("sid") else []))
+                        regs = list(it.get("regions") or ([it["box"]] if it.get("box") else []))
+                        sref = _build_source_ref_with_context(docs_by_id, did, it.get("page", 0), sids, regs, it.get("text") or "")
+                        it_row_id = f"ROW-ITEM-{did}-{it['id']}"
+                        it_prop = f"{it.get('title') or ''}：{str(it.get('text') or '')[:80]}".strip("：")
+                        ver_info = _resolve_row_verification(
+                            case,
+                            docs_by_id,
+                            confirmed_pairs,
+                            row_verifications,
+                            row_id=it_row_id,
+                            support_refs=[sref],
+                            proposition=it_prop,
+                            fact_kind="stmt_only",
+                            base_blocker="",
+                            item_verified_override=False,
+                        )
+                        rows.append(
+                            dict(
+                                row_id=it_row_id,
+                                issue_id=issue_id,
+                                issue_title=issue_titles[issue_id],
+                                proposition=it_prop,
+                                fact_kind="stmt_only",
+                                fact_kind_label=_kind_label("stmt_only"),
+                                support_refs=[sref],
+                                counter_items=[],
+                                **ver_info,
+                            )
+                        )
+                else:
+                    d0 = pairs[0][0]
+                    sample_refs = []
+                    seen_pgs = set()
+                    for _, it in pairs:
+                        pg_i = int(it.get("page") or 0)
+                        if pg_i in seen_pgs and len(sample_refs) >= 6:
+                            continue
+                        seen_pgs.add(pg_i)
+                        sids = list(it.get("sids") or ([it["sid"]] if it.get("sid") else []))
+                        regs = list(it.get("regions") or ([it["box"]] if it.get("box") else []))
+                        sample_refs.append(
+                            _build_source_ref_with_context(docs_by_id, did, pg_i, sids, regs, it.get("text") or "")
+                        )
+                        if len(sample_refs) >= 6:
+                            break
+                    sample_txt = " ".join(str(it.get("text") or "")[:36] for _, it in pairs[:3])
+                    fake_f = dict(state="occ", t="comm", title=f"{d0.get('title') or ''} {sample_txt}")
+                    issue_id = _classify_fact_issue(fake_f, issue_titles, template_id=catalog_source)
+                    grp_row_id = f"ROW-CHAT-DOC-{did}"
+                    grp_prop = f"《{d0.get('title') or '沟通记录'}》待核沟通摘录（已折叠 {len(pairs)} 条，共 {d0.get('pages', 1)} 页）"
+                    ver_info = _resolve_row_verification(
+                        case,
+                        docs_by_id,
+                        confirmed_pairs,
+                        row_verifications,
+                        row_id=grp_row_id,
+                        support_refs=sample_refs,
+                        proposition=grp_prop,
+                        fact_kind="stmt_only",
+                        base_blocker="",
+                    )
+                    rows.append(
+                        dict(
+                            row_id=grp_row_id,
+                            issue_id=issue_id,
+                            issue_title=issue_titles[issue_id],
+                            proposition=grp_prop,
+                            fact_kind="stmt_only",
+                            fact_kind_label=_kind_label("stmt_only"),
+                            support_refs=sample_refs,
+                            counter_items=[],
+                            **ver_info,
+                        )
+                    )
+                    chat_collapsed_items += len(pairs)
+                    chat_grouped_rows += 1
 
     # 4) 每项合同义务的试算余额行（挂在 I-04，严格标 est 并受 pending_dedup 闸口约束）
     for ob in led["obligations"]:
@@ -987,21 +1456,29 @@ def build_issue_table(case, *, case_dir=None, _base=None):
             )
         dedup_pairs.append({**cand, "voucher_details": pair_vouchers})
 
+    ref_idx = doc_refs.build_index(case)
+    pending_pool, blockers_by_issue, global_blockers, pending_summary = _build_pending_pool_and_bind(
+        case, base, rows, active_issues, issue_titles, ref_idx
+    )
+
     slots_cfg = tpl_spec.get("slots") or {}
     issue_groups = []
     groups_by_id = {}
     for iid, ititle in active_issues:
         grp_rows = [r for r in rows if r["issue_id"] == iid]
         ref_rows = [r for r in rows if r["issue_id"] != iid and iid in (r.get("ref_issue_ids") or [])]
-        if grp_rows or ref_rows or iid not in ("I-99", "G-99", "L-99"):
+        grp_blockers = blockers_by_issue.get(iid) or []
+        if grp_rows or ref_rows or grp_blockers or iid not in ("I-99", "G-99", "L-99"):
             na_rec = issue_slot_na.get(iid) if isinstance(issue_slot_na, dict) else None
             is_na = bool(isinstance(na_rec, dict) and na_rec.get("na"))
             na_reason = str(na_rec.get("reason") or "") if is_na else ""
             all_slot_rows = grp_rows + ref_rows
             obj_rows = [r for r in all_slot_rows if r.get("fact_kind") != "stmt_only"]
             stmt_rows = [r for r in all_slot_rows if r.get("fact_kind") == "stmt_only"]
+            # 仅真实反证/限定/冲突算“有相反材料”，不再把余额试算或单方提示等技术提示误标成“有相反材料”
             has_counter = any(
-                bool(r.get("counter_items")) or bool(r.get("counter_checked_qualified"))
+                bool(r.get("counter_checked_qualified"))
+                or any(ci.get("kind") in _REAL_COUNTER_KINDS for ci in (r.get("counter_items") or []))
                 for r in all_slot_rows
             )
             all_verified = bool(all_slot_rows) and all(
@@ -1033,6 +1510,10 @@ def build_issue_table(case, *, case_dir=None, _base=None):
                 workflow_cues=[],
                 row_count=len(grp_rows),
                 referenced_count=len(ref_rows),
+                blocker_count=len(grp_blockers),
+                direct_blocker_count=sum(1 for b in grp_blockers if not b.get("is_cross_issue")),
+                cross_blocker_count=sum(1 for b in grp_blockers if b.get("is_cross_issue")),
+                blockers=grp_blockers,
                 pending_count=sum(
                     1
                     for r in grp_rows
@@ -1127,6 +1608,11 @@ def build_issue_table(case, *, case_dir=None, _base=None):
         case_version=snap_int["case_version"],
         snapshot_revision=base["revision"],
         summary=dict(
+            issue_mode="mode_a" if snap_int["facts"] else "local_fallback",
+            facts_engine=str((case.get("case_facts") or {}).get("engine") or ""),
+            issue_group_count=len([g for g in issue_groups if g["issue_id"] not in ("G-99", "I-99", "L-99")]),
+            chat_collapsed_items=chat_collapsed_items,
+            chat_grouped_rows=chat_grouped_rows,
             total_rows=len(rows),
             located_unverified_rows=sum(1 for r in rows if r["status"] == "located"),
             source_verified_rows=sum(
@@ -1148,6 +1634,9 @@ def build_issue_table(case, *, case_dir=None, _base=None):
         ),
         issues=issue_groups,
         rows=rows,
+        pending_pool=pending_pool,
+        global_blockers=global_blockers,
+        pending_summary=pending_summary,
         dedup_pairs=dedup_pairs,
         ledger_summary=led["summary"],
         obligations=led["obligations"],
@@ -1230,7 +1719,7 @@ def export_sales_draft_docx(case, *, case_dir=None, _base=None):
     # 三、事实与理由（四态严格区分，零越权评价词）
     doc.add_heading("三、事实与理由（草稿）", level=2)
 
-    agr_facts = [f for f in ext["facts"] if f["state"] == "agr"]
+    agr_facts = [f for f in ext["facts"] if f["state"] == "agr" and not f["stmt_only"]]
     occ_facts = [f for f in ext["facts"] if f["state"] == "occ" and not f["stmt_only"]]
     stmt_facts = [f for f in ext["facts"] if f["stmt_only"]]
 

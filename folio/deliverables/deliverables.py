@@ -1171,6 +1171,7 @@ def build_internal_brief(case, *, _ev=None, _dv=None, _audits=None):
                 text=t["text"],
                 fingerprint=t.get("fingerprint", ""),
                 state=state,
+                decision_status=(dec or {}).get("status") or "",
                 stale=bool(dec and dec.get("stale")),
                 stale_reason=(dec or {}).get("stale_reason", ""),
                 reason=(dec or {}).get("note", ""),
@@ -1924,15 +1925,17 @@ def apply_deliverable_op(case, body):
                     entry["role"] = str(tg.get("role"))[:40]
                 clean_targets.append(entry)
         why_txt = str(body.get("why") or "律师手动添加的补证核实问题").strip()[:240]
-        # 按 matter_key 合并同一事项给委托人的补证问题，内部完整保留每一处来源与内部理由
+        # 仅当同一 matter_key 下已有「待补且问句实质相同」的条目时才合并来源，绝不静默吞掉第二条不同问句
         if matter_key:
+            norm_new_q = re.sub(r"[\s，。；、？！?!,.]+", "", q).lower()
             existing = next(
                 (
                     g
                     for g in gaps
                     if isinstance(g, dict)
                     and g.get("matter_key") == matter_key
-                    and (case.get("gap_checks") or {}).get(g.get("key"), {}).get("status") != "verified"
+                    and (case.get("gap_checks") or {}).get(g.get("key"), {}).get("status", "pending") == "pending"
+                    and re.sub(r"[\s，。；、？！?!,.]+", "", str(g.get("question") or "")).lower() == norm_new_q
                 ),
                 None,
             )

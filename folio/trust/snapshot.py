@@ -225,6 +225,11 @@ def _build_fact_records_view(case, dv, *, include_internal_notes):
 
         has_unresolved = any(a["state"] != "active" for a in adj_items)
         has_stale = any(a["stale"] for a in adj_items)
+        eff_stmt_only = (
+            all(bool(r.get("stmt")) for r in raw_records)
+            if raw_records
+            else bool(f.get("stmt_only"))
+        )
         out.append(
             dict(
                 id=f["id"],
@@ -236,7 +241,7 @@ def _build_fact_records_view(case, dv, *, include_internal_notes):
                 title=f.get("title", ""),
                 state=f.get("state") or "occ",
                 state_label=f.get("state_label") or f.get("state") or "occ",
-                stmt_only=bool(f.get("stmt_only")),
+                stmt_only=eff_stmt_only,
                 key=bool(f.get("key")),
                 raw_records=raw_records,
                 adjudication=adj_items,
@@ -384,6 +389,16 @@ def build_shared_base(case, *, case_dir=None):
         )
         for t in dv["targets"]
     ]
+    cov_act_sig = {
+        k: dict(action=v.get("action", ""), rev=v.get("reviewed_rev", ""))
+        for k, v in (cov_state.get("actions") or {}).items()
+        if isinstance(v, dict)
+    }
+    cov_link_sig = {
+        k: str(v.get("issue_id") or "")
+        for k, v in (cov_state.get("issue_links") or {}).items()
+        if isinstance(v, dict)
+    }
     revision = _short_hash(
         dict(
             case_version=int(case.get("version") or 1),
@@ -396,6 +411,8 @@ def build_shared_base(case, *, case_dir=None):
             issue_overrides=issue_ov_sig,
             issue_slot_na=slot_na_sig,
             counter_checks=counter_chk_sig,
+            coverage_actions=cov_act_sig,
+            coverage_links=cov_link_sig,
             audit_dispositions=audit_disp_sig,
         )
     )
@@ -510,9 +527,19 @@ def resolve_case_snapshot(case, *, audience="internal", _base=None, case_dir=Non
             )
             for a in led["allocations"]
         ]
+        included_doc_set = set(included_doc_ids)
+        cov_excs = (base.get("cov") or {}).get("exceptions") or []
+        high_prio_cov = sum(
+            1
+            for ex in cov_excs
+            if ex.get("source_layer") == "structural"
+            and ex.get("kind") in ("ocr_divergence", "ocr_blind_region", "page_unreadable", "doc_truncated")
+            and (not included_doc_set or ex.get("doc") in included_doc_set)
+        )
+        pending_gate["high_priority_coverage"] = high_prio_cov
         pending_gate["pending_duplicates"] = led["summary"]["duplicate_candidates_pending"]
         pending_gate["has_pending_blockers"] = bool(
-            pending_gate["has_pending_blockers"] or led["summary"]["has_pending_duplicates"]
+            pending_gate["has_pending_blockers"] or led["summary"]["has_pending_duplicates"] or high_prio_cov
         )
         return dict(
             audience="external",

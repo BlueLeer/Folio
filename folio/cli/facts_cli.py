@@ -94,6 +94,10 @@ def apply_facts_to_case(
             sid = s["id"]
             if re.fullmatch(r"(?:E[0-9]+|F[0-9a-f]{32})", sid) and (root / cid / sid).exists():
                 shutil.copytree(root / cid / sid, stage / sid)
+        for sidecar_name in ("coverage.json", "ledger.json"):
+            sc_src = root / cid / sidecar_name
+            if sc_src.is_file():
+                shutil.copy2(sc_src, stage / sidecar_name)
         (stage / "case.json").write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
         stage.rename(root / new_id)
     return c, bundle, report

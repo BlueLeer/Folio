@@ -349,27 +349,78 @@ export function renderLocalFactsAudit() {
 
 export function brainModalHtml() {
   const prev = S.outboundPreview
-  const prevHtml = prev
+  const engines = S.cliEngines || []
+  const availEngines = engines.filter((e) => e.available)
+  const curEng = S.selectedCliEngine || availEngines[0]?.id || engines[0]?.id || ''
+  const hasFacts = Boolean(S.c?.case_facts?.facts?.length)
+  const cliOptsHtml = engines.length
+    ? engines
+        .map(
+          (e) =>
+            `<option value="${esc(e.id)}" ${e.id === curEng ? 'selected' : ''} ${e.available ? '' : 'disabled'}>${esc(e.label)}${
+              e.available ? '' : '（本机未安装）'
+            }</option>`,
+        )
+        .join('')
+    : '<option value="">正在探测本机已装 CLI…</option>'
+  const curSpec = engines.find((e) => e.id === curEng)
+  const cliPrev = prev && prev.mode === 'cli' ? prev : null
+  const apiPrev = prev && prev.mode !== 'cli' ? prev : null
+
+  const cliPrevHtml = cliPrev
+    ? `<div class="org-cli-box mt8">
+       <div><strong>外发前核对（本机 CLI 模式）</strong></div>
+       <small>调用引擎：${esc(cliPrev.service || curEng)} · 隔离策略：${esc(cliPrev.model || '')}</small><br>
+       <small>发送范围：<b>${cliPrev.active_doc_count}</b> 份有效材料${
+         cliPrev.ignored_excluded_count ? `（已排除 ${cliPrev.ignored_excluded_count} 份已忽略材料）` : ''
+       } · 字段：${esc((cliPrev.fields_sent || []).join('、'))} · 脱敏：${esc(cliPrev.desensitize_label)}</small>
+       ${cliPrev.blocked ? `<div class="warn mt6">${esc(cliPrev.blocked_reason)}</div>` : ''}
+       ${
+         !cliPrev.blocked
+           ? `<label class="line mt8"><input type="checkbox" id="cliAuthChk" ${S.cliAuthorized ? 'checked' : ''}><span>我已核对以上发送范围，显式授权本次调用（结果将在本机逐字回查原图坐标并生成独立副本，不改原案）</span></label>
+              <div class="brain-actions mt8">${btn('runcli', '确认授权并后台全案精读', 'solid tiny')}${btn('clearpreview', '取消', 'outline tiny')}</div>`
+           : ''
+       }
+      </div>`
+    : ''
+
+  const apiPrevHtml = apiPrev
     ? `<div class="org-cli-box mt8">
        <div><strong>外发前核对</strong></div>
-       <small>接收服务：${esc(prev.service || '（未填）')} · 模型：${esc(prev.model || '（未填）')}</small><br>
-       <small>发送范围：<b>${prev.active_doc_count}</b> 份有效材料${
-         prev.ignored_excluded_count ? `（已排除 ${prev.ignored_excluded_count} 份已忽略材料）` : ''
-       } · 字段：${esc((prev.fields_sent || []).join('、'))} · 脱敏：${esc(prev.desensitize_label)}</small>
-       ${prev.blocked ? `<div class="warn mt6">${esc(prev.blocked_reason)}</div>` : ''}
+       <small>接收服务：${esc(apiPrev.service || '（未填）')} · 模型：${esc(apiPrev.model || '（未填）')}</small><br>
+       <small>发送范围：<b>${apiPrev.active_doc_count}</b> 份有效材料${
+         apiPrev.ignored_excluded_count ? `（已排除 ${apiPrev.ignored_excluded_count} 份已忽略材料）` : ''
+       } · 字段：${esc((apiPrev.fields_sent || []).join('、'))} · 脱敏：${esc(apiPrev.desensitize_label)}</small>
+       ${apiPrev.blocked ? `<div class="warn mt6">${esc(apiPrev.blocked_reason)}</div>` : ''}
        ${
-         !prev.blocked
+         !apiPrev.blocked
            ? `<div class="brain-actions mt8">${btn('runbrain', '确认范围并发送生成副本', 'solid tiny')}${btn('clearpreview', '取消', 'outline tiny')}</div>`
            : ''
        }
       </div>`
     : ''
+
   return (
-    `<div class="brain-box"><h4>连接模型接口生成全案事实</h4>` +
-    `<label>接口地址<input id="llmUrl" placeholder="例如 http://127.0.0.1:11434/v1" value="${esc(prev?.service || '')}"></label>` +
-    `<label>模型名<input id="llmModel" placeholder="例如 qwen3:14b" value="${esc(prev?.model || '')}"></label>` +
+    `<div class="brain-box">
+      <h4>使用本机 AI CLI 执行全案精读（模式 A · 跨材料归并降噪）</h4>
+      <small class="muted">将全卷有效材料的行号 OCR 数据包交给已登录的本机 CLI（Codex / Claude / Antigravity 等）通读归并，回到本机后逐字回查 OCR 坐标验真并生成独立副本，可将数百条零散摘录收敛为 15–40 条核心争点事实。</small>
+      <label class="mt8">选择本机 CLI 引擎<select id="cliEngineSel">${cliOptsHtml}</select></label>
+      ${curSpec ? `<small class="muted">${esc(curSpec.isolation_note || '')}</small>` : ''}
+      <label class="line mt6"><input type="checkbox" id="cliDesensChk" ${S.cliDesensitize ? 'checked' : ''}><span>外发前自动脱敏（推荐：隐藏姓名、证件号、手机号、账号与机构名，返回后本机还原并核对原图）</span></label>
+      ${
+        hasFacts
+          ? `<label class="line mt4"><input type="checkbox" id="cliIncChk" ${S.cliIncremental ? 'checked' : ''}><span>仅增量精读尚未覆盖的新增材料</span></label>`
+          : ''
+      }
+      <div class="brain-actions mt8">${btn('previewcli', '预览外发范围', 'outline', !availEngines.length)}</div>
+      ${!availEngines.length && engines.length ? '<small class="muted">未检测到已安装的 codex / claude / agy / codebuddy CLI，可使用下方自定义接口或手工导入。</small>' : ''}
+      ${cliPrevHtml}
+    </div>` +
+    `<details class="brain-box" ${apiPrev ? 'open' : ''}><summary>连接自定义 OpenAI 兼容接口（本机 Ollama / 云端 API）</summary>` +
+    `<label class="mt8">接口地址<input id="llmUrl" placeholder="例如 http://127.0.0.1:11434/v1" value="${esc(apiPrev?.service || '')}"></label>` +
+    `<label>模型名<input id="llmModel" placeholder="例如 qwen3:14b" value="${esc(apiPrev?.model || '')}"></label>` +
     `<label>API Key <small>本机服务可留空，不落盘</small><input id="llmKey" type="password" placeholder="sk-..."></label>` +
-    `<div class="brain-actions">${btn('previewbrain', '预览发送范围', 'outline')}</div>${prevHtml}</div>` +
+    `<div class="brain-actions">${btn('previewbrain', '预览发送范围', 'outline')}</div>${apiPrevHtml}</details>` +
     `<details class="brain-box"><summary>手工导入事实 JSON / 下载 OCR 数据包</summary>` +
     `<div class="brain-actions mt8"><a class="outline tiny" href="/api/${S.c.id}/packet" download="${esc(S.c.id)}_packet.json">下载本卷 OCR 数据包（仅含有效材料）</a></div>` +
     `<textarea id="factsJson" rows="5" placeholder='粘贴 {"cause":"...", "facts":[...]} JSON'></textarea>` +
@@ -525,8 +576,15 @@ Object.assign(actions, {
   },
   see: jumpCheck,
   seefact: (idx) => jumpTarget(S.factLinks[+idx]),
-  facttab: (k) => {
+  facttab: async (k) => {
     S.factsTab = k
+    if (k === 'brain' && S.c?.id && !(S.cliEngines || []).length) {
+      try {
+        const res = await api(S.c.id + '/facts/engines')
+        S.cliEngines = res?.engines || []
+        if (!S.selectedCliEngine) S.selectedCliEngine = S.cliEngines.find((e) => e.available)?.id || ''
+      } catch {}
+    }
     actions.facts()
   },
   tlgroup: (k) => {
@@ -574,24 +632,83 @@ Object.assign(actions, {
       modal.classList.add('audit', 'wide-modal')
     }
   },
-  brain: () => {
+  brain: async () => {
     S.outboundPreview = null
-    dialog('全案精读与模型设置', brainModalHtml(), '', 'brain')
+    S.cliAuthorized = false
+    if (S.c?.id) {
+      try {
+        const res = await api(S.c.id + '/facts/engines')
+        S.cliEngines = res?.engines || []
+        if (!S.selectedCliEngine || !S.cliEngines.some((e) => e.id === S.selectedCliEngine && e.available)) {
+          S.selectedCliEngine = S.cliEngines.find((e) => e.available)?.id || ''
+        }
+      } catch {
+        S.cliEngines = []
+      }
+    }
+    dialog('全案精读（模式 A）与模型设置', brainModalHtml(), '', 'brain')
     modal.classList.add('audit')
   },
   clearpreview: () => {
     S.outboundPreview = null
-    if (S.activeModal?.kind === 'brain') actions.brain()
-    else actions.facts()
+    S.cliAuthorized = false
+    if (S.activeModal?.kind === 'brain') {
+      dialog('全案精读（模式 A）与模型设置', brainModalHtml(), '', 'brain')
+      modal.classList.add('audit')
+    } else actions.facts()
+  },
+  previewcli: async () => {
+    const engine = $('#cliEngineSel')?.value || S.selectedCliEngine
+    if (!engine) return toast('当前未检测到可用的本机 CLI 引擎')
+    S.selectedCliEngine = engine
+    S.cliDesensitize = Boolean($('#cliDesensChk')?.checked ?? true)
+    S.cliIncremental = Boolean($('#cliIncChk')?.checked ?? false)
+    S.cliAuthorized = false
+    S.outboundPreview = await api(
+      S.c.id + '/facts/preview',
+      JSON.stringify({
+        mode: 'cli',
+        engine,
+        desensitized: S.cliDesensitize,
+        incremental: S.cliIncremental,
+      }),
+    )
+    if (S.activeModal?.kind === 'brain') {
+      dialog('全案精读（模式 A）与模型设置', brainModalHtml(), '', 'brain')
+      modal.classList.add('audit')
+    } else actions.facts()
+  },
+  runcli: async () => {
+    const engine = S.outboundPreview?.engine || $('#cliEngineSel')?.value || S.selectedCliEngine
+    if (!engine) return toast('请先选择本机 CLI 引擎')
+    const authChecked = Boolean($('#cliAuthChk')?.checked)
+    if (!authChecked) return toast('请先勾选显式外发授权确认框')
+    S.outboundPreview = null
+    S.cliAuthorized = false
+    const job = await api(
+      S.c.id + '/facts?async=1',
+      JSON.stringify({
+        mode: 'cli',
+        engine,
+        desensitized: S.cliDesensitize,
+        incremental: S.cliIncremental,
+        authorized: true,
+        create_copy: true,
+        async: true,
+      }),
+    )
+    close()
+    trackJob(job)
+    toast('已转入后台执行全案精读（模式 A），完成后可在右下角一键查看精读争点')
   },
   previewbrain: async () => {
     const base_url = $('#llmUrl')?.value.trim()
     const model = $('#llmModel')?.value.trim()
     if (!base_url || !model) return toast('请先填写接口地址与模型名')
     const keyVal = $('#llmKey')?.value || ''
-    S.outboundPreview = await api(S.c.id + '/facts/preview', JSON.stringify({ base_url, model, incremental: false }))
+    S.outboundPreview = await api(S.c.id + '/facts/preview', JSON.stringify({ mode: 'api', base_url, model, incremental: false }))
     if (S.activeModal?.kind === 'brain') {
-      dialog('全案精读与模型设置', brainModalHtml(), '', 'brain')
+      dialog('全案精读（模式 A）与模型设置', brainModalHtml(), '', 'brain')
       modal.classList.add('audit')
     } else {
       actions.facts()

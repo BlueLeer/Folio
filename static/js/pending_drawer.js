@@ -309,17 +309,16 @@ export function collectPendingItems() {
   // 2) 疑似同笔凭证
   const duplicates = (c.ledger?.duplicate_candidates || []).filter((p) => p.status === 'pending')
 
-  // 3) 原文待辨、留疑与结构硬盲区（低置信度「字迹较模糊」按材料折叠汇总，避免 90+ 碎片淹没高优待核）
+  // 3) 原文待辨、留疑与结构硬盲区（低置信度「字迹较模糊」独立去重，绝不抵消同位置的律师主动留疑）
   const readIssues = []
   const lowConfByDoc = new Map()
   let lowConfTotal = 0
-  const seenRead = new Set()
+  const seenHighRead = new Set()
+  const seenLowConf = new Set()
   const covExcs = c.coverage?.exceptions || []
   for (const ex of covExcs) {
     if (ex.source_layer !== 'structural') continue
     const sig = `${ex.doc}:${ex.page}:${ex.sid || ex.key}`
-    if (seenRead.has(sig)) continue
-    seenRead.add(sig)
     const rec = {
       key: ex.key,
       kind: 'coverage',
@@ -332,8 +331,11 @@ export function collectPendingItems() {
       box: ex.box || [],
       title: ex.title,
       detail: ex.detail,
+      linkedIssueId: ex.linked_issue_id || '',
     }
     if (ex.kind === 'ocr_low_confidence') {
+      if (seenLowConf.has(sig)) continue
+      seenLowConf.add(sig)
       lowConfTotal++
       let grp = lowConfByDoc.get(ex.doc)
       if (!grp) {
@@ -342,6 +344,8 @@ export function collectPendingItems() {
       }
       grp.items.push(rec)
     } else {
+      if (seenHighRead.has(sig)) continue
+      seenHighRead.add(sig)
       readIssues.push(rec)
     }
   }
@@ -350,8 +354,8 @@ export function collectPendingItems() {
     for (const it of d.items || []) {
       if (!it.verify && it.status !== 'doubtful' && !it.recheck) continue
       const sig = `${d.id}:${it.page || 0}:${it.sid || it.id}`
-      if (seenRead.has(sig)) continue
-      seenRead.add(sig)
+      if (seenHighRead.has(sig)) continue
+      seenHighRead.add(sig)
       readIssues.push({
         key: `ITEM-${d.id}-${it.id}`,
         kind: 'item',

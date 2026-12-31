@@ -280,8 +280,10 @@ export function renderIssuesModal(opts = {}) {
   const fmtMoneyOrStatus = (val, unit = ' 元') =>
     !val || val === '尚未核算' || String(val).includes('待核') ? esc(val || '尚未核算') : `${esc(val)}${unit}`
 
+  const issueCatCnt =
+    sum.issue_group_count ?? (S.issueData.issues || []).filter((g) => !['G-99', 'I-99', 'L-99'].includes(g.issue_id)).length
   const tabsHtml = `<div class="bar wrap mb6"><div class="f-tabs sub-tabs">
-    ${btn('issuetab:table', `争点（${sum.total_rows || 0}）`, S.issueTab === 'table' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
+    ${btn('issuetab:table', `争点（${issueCatCnt}大项 · ${sum.total_rows || 0}条）`, S.issueTab === 'table' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
     ${btn('issuetab:timeline', '时间线', S.issueTab === 'timeline' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
     ${btn('issuetab:matrix', '对照表', S.issueTab === 'matrix' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
   </div><div class="line wrap">
@@ -290,10 +292,20 @@ export function renderIssuesModal(opts = {}) {
     ${btn('brief', prof.confirmed ? '案由：' + esc(prof.display_label || prof.cause || '已确认') : '设置案由与代理方', 'plain tiny')}
   </div></div>`
 
+  const modeBanner =
+    sum.issue_mode === 'mode_a'
+      ? `<div class="issue-note-bar bar wrap"><small><strong>全案精读视图（模式 A${sum.facts_engine ? ` · ${esc(sum.facts_engine)}` : ''}）</strong>：已跨材料归并 <b>${sum.total_rows || 0}</b> 条事实命题，每条均经本机回查原图坐标。</small>${btn('brain', '重新/增量精读', 'plain tiny')}</div>`
+      : `<div class="issue-note-bar bar wrap"><small><strong>纯本机初筛视图</strong>：当前按单文档摘录归类${
+          sum.chat_collapsed_items
+            ? `（已将 ${sum.chat_collapsed_items} 条零散聊天摘录折叠为 ${sum.chat_grouped_rows} 条线索）`
+            : ''
+        }，尚未跨材料归并；可启用本机 CLI / 外部强模型执行全案精读大幅降噪。</small>${btn('brain', '全案精读（模式 A）', 'outline tiny')}</div>`
+
   const draftScopeNote =
-    prof.confirmed && prof.draft_supported === false && prof.draft_support_note
+    modeBanner +
+    (prof.confirmed && prof.draft_supported === false && prof.draft_support_note
       ? `<div class="issue-note-bar"><small>${esc(prof.draft_support_note)}</small></div>`
-      : ''
+      : '')
 
   const isLaborLedger = S.issueData.ledger_mode === 'labor_income'
   const lis = S.issueData.labor_income_summary || {}
@@ -327,7 +339,7 @@ export function renderIssuesModal(opts = {}) {
   let leftHtml = ''
   if (S.issueTab === 'table') {
     const allRows = S.issueData.rows || []
-    const isCatchAll = (iid) => iid === 'G-99' || iid === 'I-99'
+    const isCatchAll = (iid) => iid === 'G-99' || iid === 'I-99' || iid === 'L-99'
     const coreRows = allRows.filter((r) => !isCatchAll(r.issue_id))
     const otherRowsCount = allRows.length - coreRows.length
     const hasCoreSplit = coreRows.length > 0 && otherRowsCount >= 12
@@ -674,7 +686,7 @@ export async function openIssuesModal(keepScroll = false, opts = {}) {
   if (opts.nextFilter !== undefined) S.issueFilter = opts.nextFilter
   else if (opts.resetPreview) {
     const allR = S.issueData.rows || []
-    const coreCnt = allR.filter((r) => r.issue_id !== 'G-99' && r.issue_id !== 'I-99').length
+    const coreCnt = allR.filter((r) => r.issue_id !== 'G-99' && r.issue_id !== 'I-99' && r.issue_id !== 'L-99').length
     S.issueFilter = coreCnt > 0 && allR.length - coreCnt >= 12 ? 'core' : 'all'
   }
   if (opts.nextCovFilter !== undefined) S.covLayerFilter = opts.nextCovFilter

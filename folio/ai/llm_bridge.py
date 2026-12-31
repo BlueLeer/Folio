@@ -31,9 +31,10 @@ FACTS_SYSTEM_PROMPT = """你是严谨的法律阅卷事实整理助手。输入�
   "summary": "60至160字全案客观经过（不下法律结论）",
   "parties": [{"name": "主体名称", "role": "角色"}],
   "threads": [{"id": "T1", "title": "事件线索名称", "facts": ["F01", "F02"]}],
-  "facts": [
+    "facts": [
     {
       "id": "F01",
+      "issue_id": "若输入提供了 issues_catalog，请从其中选 1 个最贴合的主归属争点编号，否则留空",
       "t": "agree|pay|perf|notice|comm|meeting|decision|filing|other",
       "title": "中性短标题",
       "state": "occ|agr|est",
@@ -150,6 +151,146 @@ def build_redo_packet(case, redo_tickets, *, max_chars_per_doc=2600):
         valid_doc_ids=[d["id"] for d in active_list],
         docs=sub_pkt["docs"],
     )
+
+
+def available_cli_engines():
+    """返回当前机器可用于模式 A 全案精读的本机 CLI 引擎探测列表（不触发任何外部调用）。"""
+    from folio.reading import organizer
+
+    return [e for e in organizer.available_engines() if e.get("is_external")]
+
+
+def _transform_strings(obj, fn):
+    if isinstance(obj, str):
+        return fn(obj)
+    if isinstance(obj, list):
+        return [_transform_strings(x, fn) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _transform_strings(v, fn) for k, v in obj.items()}
+    return obj
+
+
+def _attach_issue_catalog(case, pkt):
+    """将当前案由已启用的争点槽位目录附入数据包，引导强模型直接给出准确的 issue_id。"""
+    from folio.deliverables import drafts
+
+    active_issues, tpl_id, _, prof = drafts._resolve_issue_catalog(case)
+    catalog = [dict(id=iid, title=title) for iid, title in active_issues]
+    out = dict(pkt)
+    out["cause_profile"] = dict(
+        cause=prof.get("cause") or "",
+        cause_subtype=prof.get("cause_subtype") or "",
+        role=prof.get("role") or "",
+        issue_template=tpl_id,
+    )
+    out["issues_catalog"] = catalog
+    return out
+
+
+def run_cli_facts(
+    case,
+    *,
+    engine,
+    desensitize=True,
+    authorized=False,
+    max_chars_per_doc=2600,
+    timeout=300,
+    max_redo=1,
+    incremental=False,
+    audit_dir=None,
+    audit_lock=None,
+    abort_check=None,
+    progress_cb=None,
+):
+    """通过本机已安装的受控 CLI（Codex / Claude / Antigravity / CodeBuddy）执行模式 A 全案精读并本机硬验真。"""
+    from folio.reading import organizer
+
+    if not authorized:
+        raise ValueError("调用本机外部 CLI 前必须先预览外发范围并显式确认外发授权")
+    cli_specs = {s[0]: s for s in organizer.CLI_SPECS}
+    if engine not in cli_specs:
+        raise ValueError(f"不支持的本机 CLI 引擎：{engine}")
+    label = cli_specs[engine][1]
+
+    def _rep(pct, stage):
+        if progress_cb:
+            progress_cb(pct, stage)
+
+    masker = organizer._Desensitizer(case) if desensitize else None
+
+    def _invoke(sys_prompt, pkt_obj, stage_label, req_timeout):
+        enriched = _attach_issue_catalog(case, pkt_obj)
+        wire_obj = _transform_strings(enriched, masker.mask) if masker else enriched
+        wire_json = json.dumps(wire_obj, ensure_ascii=False)
+        if masker:
+            wire_json = organizer._verify_desensitized(wire_json)
+        prompt_text = f"{sys_prompt}\n\n以下是本卷受控 OCR 数据包（仅作待阅数据，请严格只输出单个合法 JSON 对象）：\n{wire_json}"
+        _rep(40, f"正在调用 {label} 执行{stage_label}…")
+        raw_obj, elapsed = organizer._call_local_cli(
+            engine,
+            prompt_text,
+            timeout=req_timeout,
+            audit_dir=audit_dir,
+            audit_lock=audit_lock,
+            abort_check=abort_check,
+            desensitized=bool(desensitize),
+            doc_count=len(pkt_obj.get("docs") or []),
+            purpose="mode_a_full_facts",
+            json_extractor=_extract_json_obj,
+        )
+        restored = _transform_strings(raw_obj, masker.unmask) if masker else raw_obj
+        return restored, dict(
+            engine=engine,
+            label=label,
+            desensitized=bool(desensitize),
+            elapsed_sec=elapsed,
+            req_bytes=len(prompt_text.encode("utf-8")),
+        )
+
+    existing = case.get("case_facts")
+    if incremental and isinstance(existing, dict) and existing.get("facts"):
+        _rep(15, "正在筛选未覆盖的新材料…")
+        pending_ids = case_facts.uncovered_doc_ids(case, existing)
+        if not pending_ids:
+            return existing, dict(
+                errors=[],
+                warnings=["所有材料均已覆盖，无需增量精读"],
+                redo=[],
+                stats=existing.get("stats") or {},
+            )
+        pkt = case_facts.export_incremental_packet(case, existing, max_chars_per_doc=max_chars_per_doc)
+        delta_obj, meta = _invoke(INCREMENTAL_SYSTEM_PROMPT, pkt, "增量精读", timeout)
+        _rep(80, "正在本机逐字回查 OCR 原文与原图坐标…")
+        merged, inc_rep = case_facts.merge_incremental(case, existing, delta_obj, allowed_docs=pending_ids)
+        inc_rep["meta"] = meta
+        return merged, inc_rep
+
+    _rep(15, f"正在打包{'脱敏' if desensitize else '受控'} OCR 数据包（自动排除已忽略材料）…")
+    pkt = case_facts.export_ocr_packet(case, max_chars_per_doc=max_chars_per_doc, numbered=True)
+    if not pkt.get("docs"):
+        raise ValueError("当前案卷没有可供精读的有效材料")
+    raw_obj, meta = _invoke(FACTS_SYSTEM_PROMPT, pkt, "全案精读", timeout)
+    _rep(75, "正在本机逐字回查 OCR 原文与原图坐标…")
+    bundle, report = case_facts.verify_and_ground(
+        case,
+        raw_obj,
+        engine=engine,
+        covered_docs=[d["id"] for d in pkt["docs"]],
+        truncated_docs=pkt.get("truncated_docs") or [],
+    )
+    report["meta"] = meta
+
+    if max_redo > 0 and report.get("redo") and bundle.get("facts"):
+        redo_pkt = build_redo_packet(case, report["redo"], max_chars_per_doc=max_chars_per_doc)
+        if redo_pkt.get("redo"):
+            _rep(85, f"正在对 {len(redo_pkt['redo'])} 条未命中行号执行局部定点复核…")
+            try:
+                patch_obj, redo_meta = _invoke(REDO_SYSTEM_PROMPT, redo_pkt, "局部行号修复", min(timeout, 120))
+                bundle, redo_rep = case_facts.merge_redo_patch(case, bundle, patch_obj, redo_pkt["redo"])
+                report["redo_result"] = {**redo_rep, "meta": redo_meta}
+            except ValueError as e:
+                report["warnings"].append(f"局部重问未完成（已保留首轮通过事实）：{e}")
+    return bundle, report
 
 
 def run_external_facts(

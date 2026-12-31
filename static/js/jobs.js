@@ -101,7 +101,9 @@ export function renderJobDock() {
                 ? '查看改前对比'
                 : j.result.route === 'orgplan'
                   ? '查看整理提案'
-                  : '打开案卷',
+                  : j.result.route === 'issues'
+                    ? '查看精读争点'
+                    : '打开案卷',
               'solid tiny',
             )
           : ''
