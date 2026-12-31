@@ -121,7 +121,7 @@ export const side = () => {
                   ? `<span class="doc-st is-key-done" title="重点已核，余 ${prog.pendingOther} 条未核">重点已核 · 余${prog.pendingOther}</span>`
                   : ''
               const riskMark = prog.unresolved
-                ? `<span class="doc-st is-doubt" title="有 ${prog.unresolved} 条待核或留疑">${icon('flag', 11)}待核 ${prog.unresolved}</span>`
+                ? `<span class="doc-st is-doubt" title="有 ${prog.unresolved} 条待核或留疑">${icon('doubt', 12)}待核 ${prog.unresolved}</span>`
                 : ''
               return `<div class="file ${x === S.d ? 'active' : ''}" draggable="true" data-doc-id="${esc(x.id)}">
    <button type="button" data-do="doc:${esc(x.id)}" class="doc doc-card" title="${esc(x.title)}">
@@ -167,14 +167,14 @@ export const side = () => {
     ? `<div class="progress batch-bar">
    <div class="bar"><span>已选 <b>${selCount}</b> 份${hiddenSelCount ? `<small class="ig-stat">（含隐藏 ${hiddenSelCount}）</small>` : ''}</span>${btn('toggleorg', '退出整理', 'text tiny')}</div>
    <div class="batch-ops">
-    ${btn('openmerge', icon('layers', 14) + '合并' + (selCount >= 2 ? `(${selCount})` : ''), 'solid tiny', selCount < 2, '合并所选多份材料')}
+    ${btn('openmerge', icon('merge', 14) + '合并' + (selCount >= 2 ? `(${selCount})` : ''), 'solid tiny', selCount < 2, '合并所选多份材料')}
     ${btn('popmove:__batch__', icon('move', 14) + '移分类', 'outline tiny', selCount < 1, '批量移动到分类或新建分类')}
     ${btn('batchignore', icon('eyeoff', 14) + '忽略', 'outline tiny', selCount < 1, '批量忽略所选材料')}
    </div></div>`
     : `<div class="progress">${btn('sources', icon('folder') + '原始文件' + icon('right', 14), 'text')}
  <div class="bar"><span>整份已核</span><b>${count} / ${actList.length} 份${keyOnlyCount ? `<small class="ig-stat"> · 重点 ${keyOnlyCount}</small>` : ''}${igList.length ? `<small class="ig-stat"> · 忽略 ${igList.length}</small>` : ''}</b></div><progress value="${count}" max="${Math.max(1, actList.length)}"></progress></div>`
 
-  return `<aside class="${S.orgMode ? 'in-org' : ''}"><div class="bar strip"><h2>材料目录</h2><div class="strip-ops">${ib('orgplan', 'spark', '整理建议')}${btn('toggleorg', icon('layers', 15), S.orgMode ? 'ib on' : 'ib', false, S.orgMode ? '退出批量整理' : '批量多选整理')}${S.c.demo && S.c.docs.some((x) => x.kind === '退货单') ? '' : ib('append', 'plus', S.c.demo ? '补入模拟退货单' : '补充材料')}</div></div>
+  return `<aside class="${S.orgMode ? 'in-org' : ''}"><div class="bar strip"><h2>材料目录</h2><div class="strip-ops">${ib('orgplan', 'organize', '整理建议')}${btn('toggleorg', icon('checklist', 15), S.orgMode ? 'ib on' : 'ib', false, S.orgMode ? '退出批量整理' : '批量多选整理')}${S.c.demo && S.c.docs.some((x) => x.kind === '退货单') ? '' : ib('append', 'plus', S.c.demo ? '补入模拟退货单' : '补充材料')}</div></div>
  <div class="dir-filter"><div class="dir-search">${icon('search', 14)}<input type="search" id="dirSearch" placeholder="筛选目录…" value="${esc(S.dirQuery)}" aria-label="筛选材料目录"></div>${btn('dirflt:' + nextFilter, filterLabels[S.dirFilter], S.dirFilter === 'all' ? 'plain tiny' : 'outline tiny', false, '切换筛选：全部 / 未核对 / 待核实')}</div>
  <div class="directory">${groupsHtml || '<p class="dir-empty">没有匹配的材料</p>'}${newCatSlot}${ignoredSection}</div>
  ${bottomHtml}<div class="side-resizer" role="separator" aria-orientation="vertical" aria-label="调节材料目录宽度" title="拖拽调节目录宽度（双击恢复默认）"></div></aside>`
@@ -551,7 +551,7 @@ export function openOrgPlanModal() {
 
   let bodyHtml = `<div class="org-toolbar">
    <div class="line"><label class="org-eng-lbl">方式 <select id="orgEngineSel">${engOpts}</select></label>
-   ${btn('runorgplan', icon('spark', 14) + (S.orgPlan ? '重新检查' : '生成整理建议'), 'solid', curEng.is_external && !S.orgAuthorized)}</div>
+   ${btn('runorgplan', icon('organize', 14) + (S.orgPlan ? '重新检查' : '生成整理建议'), 'solid', curEng.is_external && !S.orgAuthorized)}</div>
    ${cliNotice}</div>`
 
   let hasAnyProposal = false
@@ -680,7 +680,7 @@ export function sources() {
       S.c.sources
         .map(
           (s) =>
-            `<a class="original" download href="/api/${S.c.id}/original/${s.id}">${icon('doc')}${esc(s.filename)} <small>${s.pages} 页</small>${icon('loc')}</a>`,
+            `<a class="original" download href="/api/${S.c.id}/original/${s.id}">${icon('doc')}${esc(s.filename)} <small>${s.pages} 页</small>${icon('download', 15)}</a>`,
         )
         .join(''),
   )

@@ -2,6 +2,14 @@ import Cocoa
 @preconcurrency import WebKit
 import UniformTypeIdentifiers
 
+private final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WebViewController?
+    init(target: WebViewController) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.handleWindowMessage(message.body)
+    }
+}
+
 /// 原生 WKWebView 容器：实现 Quicksilver 启动遮罩与三大必做原生代理（JS 弹窗 / 文件选择器 / 导出下载保存）。
 final class WebViewController: NSViewController, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     private let config: DesktopConfig
@@ -9,6 +17,9 @@ final class WebViewController: NSViewController, WKUIDelegate, WKNavigationDeleg
     private var splashView: NSView!
     private var splashStatusLabel: NSTextField!
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var topBarHeight: CGFloat = 52
+    private var topInteractiveRects: [CGRect] = []
+    private var isModalOpen: Bool = false
 
     init(config: DesktopConfig) {
         self.config = config
@@ -27,6 +38,13 @@ final class WebViewController: NSViewController, WKUIDelegate, WKNavigationDeleg
         let wkConfig = WKWebViewConfiguration()
         wkConfig.defaultWebpagePreferences.allowsContentJavaScript = true
         wkConfig.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let desktopScript = WKUserScript(
+            source: "document.documentElement.classList.add('folio-desktop-macos');",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        wkConfig.userContentController.addUserScript(desktopScript)
+        wkConfig.userContentController.add(WeakScriptHandler(target: self), name: "folioWindow")
 
         let wv = WKWebView(frame: root.bounds, configuration: wkConfig)
         wv.autoresizingMask = [.width, .height]
@@ -115,6 +133,75 @@ final class WebViewController: NSViewController, WKUIDelegate, WKNavigationDeleg
 
     func reloadPage() {
         webView.reload()
+    }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "folioWindow")
+    }
+
+    func handleWindowMessage(_ body: Any) {
+        if let dict = body as? [String: Any], (dict["type"] as? String) == "topRegion" {
+            if let h = dict["height"] as? Double, h > 0 {
+                topBarHeight = CGFloat(h)
+            }
+            isModalOpen = (dict["modalOpen"] as? Bool) ?? false
+            var parsed: [CGRect] = []
+            if let raw = dict["rects"] as? [[Any]] {
+                for item in raw where item.count == 4 {
+                    if let x = (item[0] as? NSNumber)?.doubleValue,
+                       let y = (item[1] as? NSNumber)?.doubleValue,
+                       let w = (item[2] as? NSNumber)?.doubleValue,
+                       let h = (item[3] as? NSNumber)?.doubleValue {
+                        parsed.append(CGRect(x: x, y: y, width: w, height: h))
+                    }
+                }
+            }
+            topInteractiveRects = parsed
+            return
+        }
+        guard let action = body as? String, let win = view.window else { return }
+        if action == "zoom" {
+            win.performZoom(nil)
+        }
+    }
+
+    /// 同步判断点击是否落在顶栏可拖拽区域（避开红黄绿窗口按钮、模态遮罩与网页交互按钮）。
+    func shouldHandleTopBarDrag(for event: NSEvent, in win: NSWindow) -> Bool {
+        guard let wv = webView else { return false }
+        // 若点在红黄绿三枚原生窗口按钮上，交由系统处理
+        for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let btn = win.standardWindowButton(kind) {
+                let ptBtn = btn.convert(event.locationInWindow, from: nil)
+                if btn.bounds.contains(ptBtn) {
+                    return false
+                }
+            }
+        }
+        // 启动遮罩可见时，顶部 52pt 均可拖拽
+        if !splashView.isHidden {
+            let ptSplash = splashView.convert(event.locationInWindow, from: nil)
+            let topDist = splashView.isFlipped ? ptSplash.y : (splashView.bounds.height - ptSplash.y)
+            return topDist >= 0 && topDist <= 52
+        }
+        if isModalOpen { return false }
+        let pt = wv.convert(event.locationInWindow, from: nil)
+        guard wv.bounds.contains(pt) else { return false }
+        let zoom = max(wv.pageZoom, 0.1)
+        let cssX = pt.x / zoom
+        let cssY = (wv.isFlipped ? pt.y : (wv.bounds.height - pt.y)) / zoom
+        guard cssY >= 0 && cssY <= topBarHeight else { return false }
+        let cssPt = CGPoint(x: cssX, y: cssY)
+        for r in topInteractiveRects {
+            if r.contains(cssPt) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func setFullScreen(_ active: Bool) {
+        let js = "document.documentElement.classList.toggle('folio-desktop-fullscreen', \(active ? "true" : "false"));"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func adjustZoom(delta: CGFloat?) {

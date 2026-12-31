@@ -1,8 +1,27 @@
 import Cocoa
 
+/// 支持在 52pt 融合顶栏空白区同步触发原生拖拽与双击缩放的窗口子类。
+final class FolioWindow: NSWindow {
+    weak var webController: WebViewController?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           let wc = webController,
+           wc.shouldHandleTopBarDrag(for: event, in: self) {
+            if event.clickCount == 2 {
+                performZoom(nil)
+            } else {
+                performDrag(with: event)
+            }
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 /// macOS 桌面应用主代理：窗口管理、完整原生菜单栏（含 ⌘C/⌘V 剪贴板）与后端生命周期联动。
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private var window: NSWindow!
+    private var window: FolioWindow!
     private var webController: WebViewController!
     private var backend: BackendProcess!
     private var config: DesktopConfig!
@@ -28,13 +47,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let controller = WebViewController(config: config)
         self.webController = controller
 
-        let win = NSWindow(
+        let win = FolioWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        win.webController = controller
         win.title = "理卷 · Folio"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = false
+        let toolbar = NSToolbar(identifier: "FolioUnifiedTitlebar")
+        toolbar.showsBaselineSeparator = false
+        win.toolbar = toolbar
+        win.toolbarStyle = .unified
         win.minSize = NSSize(width: 900, height: 640)
         win.center()
         win.setFrameAutosaveName("FolioMainWindow")
@@ -45,6 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.delegate = self
         self.window = win
 
+        win.layoutIfNeeded()
+        hideEmptyToolbarView(in: win)
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
@@ -70,6 +99,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         backend?.stop()
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        webController?.setFullScreen(true)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        webController?.setFullScreen(false)
+        if let win = window {
+            hideEmptyToolbarView(in: win)
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let win = window {
+            hideEmptyToolbarView(in: win)
+        }
+    }
+
+    /// 保留 .unified 52pt 顶栏高度（使红黄绿按钮垂直居中于 y=26pt），同时隐藏空的 NSToolbarView 避免拦截顶部 Web 按钮点击。
+    private func hideEmptyToolbarView(in win: NSWindow) {
+        guard let titlebarView = win.standardWindowButton(.closeButton)?.superview else { return }
+        for sv in titlebarView.subviews where String(describing: type(of: sv)).contains("Toolbar") {
+            if !sv.isHidden { sv.isHidden = true }
+        }
     }
 
     private func setupSignalHandlers() {

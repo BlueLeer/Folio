@@ -174,7 +174,7 @@ function renderSingleManageModal() {
       .join('')}</select></label>
     <label>或新建分类 <small>留空使用上方分类</small><input id="mgNewCat_g0" data-mg-newcat="g0" maxlength="24" placeholder="例如：岗位调整与通知" value="${esc(g0.newCategory || '')}"></label>
     <div class="mg-single-actions">
-     ${btn('mgmerge', icon('layers', 14) + '合并多份材料…', 'outline', activeDocs().length <= 1)}
+     ${btn('mgmerge', icon('merge', 14) + '合并多份材料…', 'outline', activeDocs().length <= 1)}
      ${doc.ignored ? btn('unignore:' + doc.id, icon('restore', 14) + '恢复此材料', 'outline') : ''}
     </div>
    </div>
@@ -209,7 +209,7 @@ function renderMultiManageModal() {
    <section class="mg-right" aria-label="整理结果清单">
     <div class="mg-right-head">
      <div class="line"><h3>整理结果</h3><small id="mgResStat"></small></div>
-     ${btn('mgmerge', icon('layers', 13) + '合并其它材料', 'outline tiny', activeDocs().length <= 1)}
+     ${btn('mgmerge', icon('merge', 13) + '合并其它材料', 'outline tiny', activeDocs().length <= 1)}
     </div>
     <div class="mg-res-list" id="mgResList"></div>
    </section>
@@ -280,7 +280,7 @@ export function updateMultiManageUI(opts = {}) {
       const allSelected = selN >= draft.pagesCount
       pickBarEl.innerHTML = `<span class="mg-pick-stat">已勾选 <b>${selN}</b> / ${draft.pagesCount} 页</span>
        <div class="line">
-        ${btn('mgextract:keep', icon('layers', 13) + '抽为新材料', 'solid tiny', selN === 0 || allSelected, allSelected ? '不能全选全部页面抽离' : '将勾选页面抽为一份新材料，其余页自动接续')}
+        ${btn('mgextract:keep', icon('extract', 13) + '抽为新材料', 'solid tiny', selN === 0 || allSelected, allSelected ? '不能全选全部页面抽离' : '将勾选页面抽为一份新材料，其余页自动接续')}
         ${btn('mgextract:ignore', icon('eyeoff', 13) + '抽出并忽略', 'outline tiny', selN === 0 || allSelected, '将勾选的空白页/无关页单独抽出并标记为已忽略（原件保留）')}
         ${btn('mgpickclear', '清空勾选', 'text tiny', selN === 0)}
        </div>`

@@ -26,7 +26,7 @@ export function entry(x, n) {
   const isStmtDoc = S.d?.profile === 'chat' || S.d?.profile === 'sms'
   return `<article class="entry ${S.focus?.id === x.id ? 'on' : ''}" data-id="${x.id}">
  <div class="line"><span class="seq">${String(n + 1).padStart(2, '0')}</span><h3>${esc(x.title)}</h3>${isStmtDoc ? '<span class="f-tag warn">单方陈述</span>' : ''}${alert ? '<em class="gold">待核实</em>' : ok ? `<span class="ok-mark" title="${isStmtDoc ? '已核对原文（不代表采信该说法）' : '已核对原文'}">${icon('check', 15)}</span>` : ''}
- <div class="space"></div><div class="entryTools">${x.boxes ? ib('unpack:' + x.id, 'edit', '展开逐项修改') : ib('pin:' + x.id, 'star', x.key ? '移至其他事实' : '标为重点') + ib('flag:' + x.id, 'flag', alert ? '取消待核实' : '标为待核实') + ib('edit:' + x.id, 'edit', '修改事实') + ib('remove:' + x.id, 'trash', '删除事实')}</div></div>
+ <div class="space"></div><div class="entryTools">${x.boxes ? ib('unpack:' + x.id, 'unpack', '展开逐项修改') : ib('pin:' + x.id, x.key ? 'demote' : 'promote', x.key ? '移至其余摘录' : '提为重点摘录') + ib('flag:' + x.id, alert ? 'doubt_clear' : 'doubt', alert ? '取消待核实' : '标为待核实') + ib('edit:' + x.id, 'edit', '修改摘录') + ib('remove:' + x.id, 'trash', '删除摘录')}</div></div>
  <div class="sentence">${btn('locate:' + x.id, esc(x.text), 'prose')}</div>
  ${compareExcerpt(x)}
  ${x.verify ? '<div class="needs"><small>' + esc(x.verify) + '</small>' + (x.code === 'patient' ? btn('edit:' + x.id, '填写姓名', 'text') : btn('verify:' + x.id, '对照无误', 'text')) + btn('quickgap:item:' + encodeURIComponent(x.id), '加入补证', 'text') + '</div>' : x.status === 'doubtful' ? '<div class="needs"><small>已留疑</small>' + btn('quickgap:item:' + encodeURIComponent(x.id), '加入补证', 'text') + '</div>' : x.edited ? '<small class="manual">人工修订</small> ' : ''}
@@ -303,7 +303,13 @@ Object.assign(actions, {
   saveitem: (id) =>
     save('edit', { id, value: $('#value').value, text: $('#value').value, title: $('#label')?.value }),
   flag: (id) => save('flag', { id }),
-  pin: (id) => save('pin', { id }),
+  pin: (id) => {
+    const wasKey = Boolean(item(id)?.key)
+    return save('pin', { id }, () => {
+      draw(true)
+      toast(wasKey ? '已移至下方「其余摘录」' : '已提为「重点摘录」')
+    })
+  },
   remove: async (id) => {
     if (
       await askConfirm('删除这条摘录后，关联的记载也会撤回，原件保持不变。', {

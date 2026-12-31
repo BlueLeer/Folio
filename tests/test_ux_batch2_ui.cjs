@@ -147,7 +147,7 @@ async function test(p) {
   await p.locator('.return-ctx-bar').waitFor()
   await act('returnctx')
   await p.locator('#workspace-issues:not([hidden]) #issueLeftPane').waitFor()
-  const activeFilterBtn = await p.locator('.issue-filters button.solid').textContent()
+  const activeFilterBtn = await p.locator('.issue-filters button.is-on').textContent()
   assert.ok(activeFilterBtn.includes('I-03'), '返回后应恢复 I-03 筛选')
 
   // 4) 顶栏一步直切出稿（整页工作台，非弹窗）→ 也可直接开待核 → 切回阅卷不丢状态

@@ -173,7 +173,7 @@ export function renderIssuePreviewHtml() {
     [3, '整页'],
     [4, '前后页'],
   ]
-    .map(([k, lbl]) => btn('issuelv:' + k, lbl, lv === k ? 'solid tiny' : 'outline tiny'))
+    .map(([k, lbl]) => btn('issuelv:' + k, lbl, lv === k ? 'sub-tab is-on tiny' : 'sub-tab tiny'))
     .join('')
   const pagerHtml =
     lv === 4
@@ -279,10 +279,10 @@ export function renderIssuesModal(opts = {}) {
   const fmtMoneyOrStatus = (val, unit = ' 元') =>
     !val || val === '尚未核算' || String(val).includes('待核') ? esc(val || '尚未核算') : `${esc(val)}${unit}`
 
-  const tabsHtml = `<div class="bar wrap mb6"><div class="f-tabs">
-    ${btn('issuetab:table', `争点（${sum.total_rows || 0}）`, S.issueTab === 'table' ? 'solid tiny' : 'outline tiny')}
-    ${btn('issuetab:timeline', '时间线', S.issueTab === 'timeline' ? 'solid tiny' : 'outline tiny')}
-    ${btn('issuetab:matrix', '对照表', S.issueTab === 'matrix' ? 'solid tiny' : 'outline tiny')}
+  const tabsHtml = `<div class="bar wrap mb6"><div class="f-tabs sub-tabs">
+    ${btn('issuetab:table', `争点（${sum.total_rows || 0}）`, S.issueTab === 'table' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
+    ${btn('issuetab:timeline', '时间线', S.issueTab === 'timeline' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
+    ${btn('issuetab:matrix', '对照表', S.issueTab === 'matrix' ? 'sub-tab is-on tiny' : 'sub-tab tiny')}
   </div><div class="line wrap">
     ${!defaultShowLedger ? btn('toggleledger', S.showLedger ? '收起款项对账' : '打开款项对账', 'outline tiny') : ''}
     ${btn('addcustomissue', '+ 自建争点', 'outline tiny')}
@@ -306,7 +306,7 @@ export function renderIssuesModal(opts = {}) {
     ${lsum.stmt_only_count ? `<span>单方陈述未计入：<b>${esc(lsum.stmt_only_claimed_yuan)} 元</b></span>` : ''}
     ${
       lsum.duplicate_candidates_pending
-        ? `<span class="badge-warn">疑似同笔待核：${lsum.duplicate_candidates_pending} 组</span>`
+        ? `<button type="button" class="badge-warn badge-warn-btn" data-do="issueflt:pending_dedup" title="点击筛选全部疑似同笔待核条目">疑似同笔待核：${lsum.duplicate_candidates_pending} 组 ▸</button>`
         : ''
     }
   </div>`
@@ -317,7 +317,7 @@ export function renderIssuesModal(opts = {}) {
     ${lsum.stmt_only_count ? `<span>单方陈述未计入：<b>${esc(lsum.stmt_only_claimed_yuan)} 元</b></span>` : ''}
     ${
       lsum.duplicate_candidates_pending
-        ? `<span class="badge-warn">疑似同笔待核：${lsum.duplicate_candidates_pending} 组</span>`
+        ? `<button type="button" class="badge-warn badge-warn-btn" data-do="issueflt:pending_dedup" title="点击筛选全部疑似同笔待核条目">疑似同笔待核：${lsum.duplicate_candidates_pending} 组 ▸</button>`
         : ''
     }
   </div>`
@@ -341,11 +341,21 @@ export function renderIssuesModal(opts = {}) {
           ['all', '全部争点'],
           ...(S.issueData.issues || []).map((g) => [g.issue_id, `${g.issue_id} ${g.title} (${g.row_count})`]),
         ]
-    const filterBtns = filterItems
-      .map(([k, lbl]) => btn('issueflt:' + k, lbl, effFilter === k ? 'solid tiny' : 'plain tiny'))
-      .join('')
+    const filterBtns =
+      filterItems
+        .map(([k, lbl]) => btn('issueflt:' + k, lbl, effFilter === k ? 'sub-tab is-on tiny' : 'sub-tab tiny'))
+        .join('') +
+      (effFilter === 'pending_dedup'
+        ? btn('issueflt:all', '当前：疑似同笔待核 ×', 'sub-tab is-on tiny')
+        : '')
     const rows = allRows.filter((r) =>
-      effFilter === 'all' ? true : effFilter === 'core' ? !isCatchAll(r.issue_id) : r.issue_id === effFilter,
+      effFilter === 'all'
+        ? true
+        : effFilter === 'core'
+          ? !isCatchAll(r.issue_id)
+          : effFilter === 'pending_dedup'
+            ? r.status === 'pending_dedup' || Boolean(r.pair_key)
+            : r.issue_id === effFilter,
     )
     const trs = rows
       .map((r) => {
@@ -368,8 +378,8 @@ export function renderIssuesModal(opts = {}) {
         const qualBlockHtml = r.counter_checked_qualified
           ? `<div class="cnt-item warn"><span class="f-tag warn">已核查，有限定</span> ${esc(r.counter_qualification_note)}<div class="line wrap mt4">${btn('counterqual:' + encRowId, '编辑限定', 'text tiny')}${btn('counterchk:' + encRowId + ':unchecked', '撤销', 'text tiny')}</div></div>`
           : r.counter_checked_none && !cntHtml
-            ? `<div class="line wrap"><span class="f-tag ok">已核查，暂未发现</span>${btn('counterqual:' + encRowId, '标为有限定', 'text tiny')}${btn('counterchk:' + encRowId + ':unchecked', '撤销', 'text tiny')}</div>`
-            : `<div class="line wrap">${r.counter_check_stale ? '<span class="f-tag danger">原核查已失效</span>' : ''}${!cntHtml ? `<small class="muted nowrap">未核查</small>${btn('counterchk:' + encRowId + ':checked_none', '标为无反证', 'text tiny')}` : ''}${btn('counterqual:' + encRowId, '标为有限定', 'text tiny')}</div>`
+            ? `<div class="line wrap"><span class="f-tag ok">已核查，暂未发现</span>${btn('counterchk:' + encRowId + ':unchecked', '撤销', 'text tiny')}</div>`
+            : `<div class="line wrap cnt-quiet-acts">${r.counter_check_stale ? '<span class="f-tag danger">原核查已失效</span>' : ''}${!cntHtml ? '<small class="muted nowrap">未核查</small>' : ''}<details class="cnt-more"><summary class="text tiny" title="登记反证或限定核查结果">核查 ▾</summary><div class="row-more-menu">${!cntHtml ? btn('counterchk:' + encRowId + ':checked_none', '标为无反证', 'plain tiny') : ''}${btn('counterqual:' + encRowId, '标为有限定…', 'plain tiny')}</div></details></div>`
         const canAdopt =
           !r.lawyer_adopted &&
           r.fact_kind !== 'stmt_only' &&

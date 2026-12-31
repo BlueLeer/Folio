@@ -71,17 +71,16 @@ export function renderDeliverablesModal() {
   const hasPendingEv = warnings.length > 0
   const primaryExportBtn =
     activeTab === 'external'
-      ? btn(
-          'dldeliv:evidence',
-          hasPendingEv ? '导出对外《证据目录（待核草稿）》(.docx)' : '导出对外《证据目录》(.docx)',
-          'solid tiny',
-        )
+      ? (hasPendingEv
+          ? btn('togglepending', '去处理待核项', 'solid tiny') +
+            btn('dldeliv:evidence', '导出对外《证据目录（待核草稿）》(.docx)', 'outline tiny')
+          : btn('dldeliv:evidence', '导出对外《证据目录》(.docx)', 'solid tiny'))
       : activeTab === 'client'
         ? btn('dldeliv:client_checklist', '导出《委托人补证清单》(.docx)', 'solid tiny')
         : btn('dldeliv:internal', '导出《内部核验底稿》(.docx)', 'solid tiny')
-  const tabBar = `<div class="deliv-head bar wrap"><div class="f-tabs">${tabs
-    .map(([k, lbl]) => btn('delivtab:' + k, lbl, activeTab === k ? 'solid tiny' : 'outline tiny'))
-    .join('')}</div><div class="line">${primaryExportBtn}</div></div>`
+  const tabBar = `<div class="deliv-head bar wrap"><div class="f-tabs sub-tabs">${tabs
+    .map(([k, lbl]) => btn('delivtab:' + k, lbl, activeTab === k ? 'sub-tab is-on tiny' : 'sub-tab tiny'))
+    .join('')}</div><div class="line wrap">${primaryExportBtn}</div></div>`
 
   let bodyHtml = ''
   if (activeTab === 'external') {
@@ -201,10 +200,14 @@ export function renderDeliverablesModal() {
           .join('')}</details>`
       : ''
 
+    const salesSummaryBits = [
+      `已关联 ${ev.included_count || 0} 组证据（${ev.included_docs_count || 0} 件）`,
+      hasPendingEv ? `含 ${warnings.length} 类待核提醒，导出稿将保留待核占位` : '卷内重点已核就绪',
+    ].join(' · ')
     const salesCard = prof.sales_draft_allowed
-      ? `<div class="f-thread"><div class="bar"><h4>民事起诉状初稿（${esc(prof.display_label)}）</h4>${btn(
+      ? `<div class="f-thread"><div class="bar wrap"><div><h4>民事起诉状初稿（${esc(prof.display_label)}）</h4><small class="muted">${esc(salesSummaryBits)}</small></div>${btn(
           'dldraft',
-          hasPendingEv ? '导出起诉状（待核草稿）(.docx)' : '导出起诉状初稿 (.docx)',
+          hasPendingEv ? '导出对外《民事起诉状（待核草稿）》(.docx)' : '导出对外《民事起诉状初稿》(.docx)',
           'outline tiny',
         )}</div></div>`
       : `<div class="f-thread"><div class="bar"><small class="muted">专用文书初稿需先确认案由与代理方（当前：${esc(
@@ -224,7 +227,9 @@ export function renderDeliverablesModal() {
       ])
   } else if (activeTab === 'client') {
     // 严格消费 client_checklist 白名单投影：零内部备注、零内部理由、零冲突诊断
-    const banner = renderExportBannerFor(est.client_checklist, '《委托人补证清单》')
+    const banner =
+      `<div class="audience-banner is-client"><span class="f-tag agr">发给委托人</span><span>仅含补证沟通问题清单，已自动剥离内部冲突诊断、争议理由与办案批注。</span></div>` +
+      renderExportBannerFor(est.client_checklist, '《委托人补证清单》')
     const qs = cli.questions || []
     const statusOf = (q) => q.status || (q.done ? 'verified' : 'pending')
     const pendingQs = qs.filter((q) => statusOf(q) === 'pending')
@@ -270,7 +275,7 @@ export function renderDeliverablesModal() {
   } else {
     // 内部底稿
     const banner =
-      `<div class="bar mb6"><span class="f-tag danger">仅供内部</span><small class="muted">包含冲突分析、补证内部出处、单方陈述与未入目录记录</small></div>` +
+      `<div class="audience-banner is-internal"><span class="f-tag danger">仅限内部留存</span><span>包含冲突分析、未核疑点、单方陈述与办案批注，严禁直接对外提交或发送对方。</span></div>` +
       renderExportBannerFor(est.internal, '内部《核验底稿》')
     const actDocs = activeDocs()
     const docOpts = actDocs.map((d) => `<option value="${esc(d.id)}">${esc(d.id)} · ${esc(d.title)}</option>`).join('')

@@ -28,10 +28,10 @@ export function reviewToolsParts() {
 
   // 低频运维、模型设置与高危删案收进右侧「···」菜单
   const menu =
-    btn('brief', icon('note', 15) + '案情与案由设置', 'plain') +
-    btn('brain', icon('edit', 15) + '模型与全案精读设置', 'plain') +
-    (!S.c.demo ? btn('reorg', icon('rotate', 15) + '重新整理案卷', 'plain') : '') +
-    (S.c.reorg_diff ? btn('diff', icon('search', 15) + '查看改前对比', 'plain') : '') +
+    btn('brief', icon('brief', 15) + '案情与案由设置', 'plain') +
+    btn('brain', icon('sliders', 15) + '模型与全案精读设置', 'plain') +
+    (!S.c.demo ? btn('reorg', icon('refresh', 15) + '重新整理案卷', 'plain') : '') +
+    (S.c.reorg_diff ? btn('diff', icon('diff', 15) + '查看改前对比', 'plain') : '') +
     (S.c.reprocessed_from
       ? `<a class="plain" href="#${S.c.reprocessed_from.id}">${icon('left', 15)}返回原案 · ${
           S.c.source_live_status?.changed && S.c.source_live_status?.current_version
@@ -53,7 +53,7 @@ export function renderTopBar() {
   const { primary, menu } = reviewToolsParts()
   top.innerHTML = `<div class="top-ident">${brand}<span class="divider top-crumb-part"></span>${btn(
     'cases',
-    '全部案件',
+    `<span class="crumb-back">${icon('left', 14)}</span>全部案件`,
     'crumb top-crumb-part',
   )}<span class="sep top-crumb-part">/</span><strong class="caseTitle truncate" title="${esc(
     S.c.display_name,

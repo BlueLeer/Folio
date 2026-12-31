@@ -80,7 +80,10 @@ nav .selected:hover {
 }
 .entryTools {
   display: flex;
+  align-items: center;
+  gap: 2px;
   opacity: 0;
+  pointer-events: none;
   background: var(--bg-white);
   position: absolute;
   right: 0;
@@ -88,7 +91,14 @@ nav .selected:hover {
   box-shadow: -8px 0 10px var(--bg-white);
 }
 .entryTools .ib {
-  padding: 5px;
+  padding: 6px;
+}
+.entryTools .ib[data-do^='remove:']:hover {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+.entryTools .ib[data-do^='remove:']:hover svg {
+  color: var(--danger-fg);
 }
 .entryTools svg {
   color: var(--sub);
@@ -99,6 +109,7 @@ nav .selected:hover {
 .entry:focus-within .entryTools,
 .entry.on .entryTools {
   opacity: 1;
+  pointer-events: auto;
 }
 .prose,
 .source,

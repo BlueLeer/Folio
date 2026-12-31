@@ -80,6 +80,44 @@ export async function route() {
   if (startAt === 'orgplan') actions.orgplan(startParam || '')
 }
 
+const _desktopBridge = () => window.webkit?.messageHandlers?.folioWindow
+let _topRegionRaf = 0
+const _syncDesktopTopRegion = () => {
+  const bridge = _desktopBridge()
+  if (!bridge) return
+  if (_topRegionRaf) return
+  _topRegionRaf = requestAnimationFrame(() => {
+    _topRegionRaf = 0
+    const top = $('#top')
+    const h = top ? top.getBoundingClientRect().height : 52
+    const modalOpen = Boolean(document.querySelector('dialog[open]'))
+    const rects = []
+    if (top && !modalOpen) {
+      for (const el of top.querySelectorAll('a, button, summary, input, select, textarea, .top-more-menu')) {
+        const r = el.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) {
+          rects.push([r.left - 2, r.top - 2, r.width + 4, r.height + 4])
+        }
+      }
+    }
+    bridge.postMessage({ type: 'topRegion', height: h, modalOpen, rects })
+  })
+}
+if (_desktopBridge()) {
+  const topEl = $('#top')
+  if (topEl) {
+    new MutationObserver(_syncDesktopTopRegion).observe(topEl, { childList: true, subtree: true, attributes: true })
+    if (typeof ResizeObserver !== 'undefined') new ResizeObserver(_syncDesktopTopRegion).observe(topEl)
+  }
+  const dlgEl = $('#dialog')
+  if (dlgEl) {
+    new MutationObserver(_syncDesktopTopRegion).observe(dlgEl, { attributes: true, attributeFilter: ['open'] })
+  }
+  window.addEventListener('resize', _syncDesktopTopRegion)
+  window.addEventListener('hashchange', _syncDesktopTopRegion)
+  _syncDesktopTopRegion()
+}
+
 document.addEventListener('input', (e) => {
   if (e.target.id === 'caseSearch') {
     S.caseQuery = e.target.value

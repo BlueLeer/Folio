@@ -308,15 +308,17 @@ export function renderPendingDrawer() {
     if (cf.source !== 'audit' || !String(cf.id || '').startsWith('AUD-')) {
       return `${jumpBtn}${issueBtn}${btn('quickgap:conflict:' + idx, '加入补证', 'text tiny')}`
     }
-    return (
-      jumpBtn +
-      issueBtn +
-      btn('pdaudit:' + encId + ':verified', '已核相符/说明', 'solid tiny') +
-      btn('pdaudit:' + encId + ':to_gap', '转补证', 'outline tiny') +
+    const moreMenu =
       btn('pdaudit:' + encId + ':keep_divergence', '保留分歧', 'plain tiny') +
       (cf.state === 'deferred'
-        ? btn('pdaudit:' + encId + ':revert', '取消暂留', 'text tiny')
-        : btn('pdaudit:' + encId + ':defer', '暂不处理', 'text tiny'))
+        ? btn('pdaudit:' + encId + ':revert', '取消暂留', 'plain tiny')
+        : btn('pdaudit:' + encId + ':defer', '暂不处理', 'plain tiny'))
+    return (
+      btn('pdaudit:' + encId + ':verified', '已核相符/说明', 'solid tiny') +
+      jumpBtn +
+      btn('pdaudit:' + encId + ':to_gap', '转补证', 'outline tiny') +
+      issueBtn +
+      `<details class="pd-more"><summary class="text tiny" aria-label="更多处理" title="保留分歧或暂不处理">更多…</summary><div class="pd-more-menu">${moreMenu}</div></details>`
     )
   }
 
@@ -392,40 +394,52 @@ export function renderPendingDrawer() {
 
   const readHtml = data.readIssues.length
     ? data.readIssues
-        .map(
-          (ri, i) => `<div class="pd-card">
+        .map((ri, i) => {
+          const moreItems =
+            (ri.kind === 'coverage' ? btn('pdcov:' + esc(ri.key) + ':confirm_irrelevant', '排除', 'plain tiny') : '') +
+            btn(
+              'quickgap:read:' + i,
+              ri.rawKind === 'ocr_divergence' || ri.rawKind === 'ocr_blind_region' ? '调原件/补证' : '加入补证',
+              'plain tiny',
+            )
+          const hasPrimary = ri.kind === 'coverage' && (ri.rawKind === 'ocr_divergence' || ri.rawKind === 'ocr_blind_region')
+          return `<div class="pd-card">
             <div class="pd-card-top"><strong>${esc(ri.title)}</strong><span class="f-tag warn">${esc(ri.label)}</span></div>
             <p>${esc(ri.detail.slice(0, 110))}</p>
             <div class="line wrap">
+              ${hasPrimary ? btn('pdcov:' + esc(ri.key) + ':ocr_reviewed', '已核原图', 'solid tiny') : ''}
               ${btn('pdjump:' + esc(ri.doc) + ':' + (ri.page || 0) + ':' + esc(ri.item || '') + ':' + esc(ri.sid || ''), '定位原图', 'outline tiny')}
-              ${ri.kind === 'coverage' && (ri.rawKind === 'ocr_divergence' || ri.rawKind === 'ocr_blind_region') ? btn('pdcov:' + esc(ri.key) + ':ocr_reviewed', '已核原图', 'solid tiny') : ''}
               ${ri.kind === 'coverage' && ri.rawKind === 'ocr_divergence' ? btn('pdcovlink:' + esc(ri.key), '关联争点', 'plain tiny') : ''}
-              ${ri.kind === 'coverage' ? btn('pdcov:' + esc(ri.key) + ':confirm_irrelevant', '排除', 'text tiny') : ''}
-              ${btn('quickgap:read:' + i, ri.rawKind === 'ocr_divergence' || ri.rawKind === 'ocr_blind_region' ? '调原件/补证' : '加入补证', 'text tiny')}
+              ${
+                hasPrimary
+                  ? `<details class="pd-more"><summary class="text tiny" aria-label="更多处理">更多…</summary><div class="pd-more-menu">${moreItems}</div></details>`
+                  : moreItems
+              }
             </div>
-          </div>`,
-        )
+          </div>`
+        })
         .join('')
     : '<p class="pd-empty">原文待辨 0 项</p>'
 
   const ds = data.docStats
+  const renderUnfinishedRow = ({ doc, prog }) =>
+    `<div class="pd-doc-row"><span class="truncate">${esc(doc.title)}</span><div class="line">${
+      prog.state === 'key_only'
+        ? `<small class="pd-key-tag">重点已核 · 余 ${prog.pendingOther} 条</small>`
+        : `<small class="muted">未核</small>`
+    }${btn('pdopendoc:' + esc(doc.id) + ':' + (prog.state === 'key_only' ? '1' : '0'), prog.state === 'key_only' ? '看剩余' : '去阅卷', 'outline tiny')}</div></div>`
+  const extraUnfinished = ds.unfinishedDocs.slice(8)
   const docProgHtml = `<div class="pd-doc-summary">
     <span>整份已核 <b>${ds.full} / ${ds.total}</b></span>
     ${ds.keyOnly ? `<span>重点已核 <b>${ds.keyOnly}</b></span>` : ''}
     ${ds.pending ? `<span>未核 <b>${ds.pending}</b></span>` : ''}
   </div>${
     ds.unfinishedDocs.length
-      ? `<div class="pd-doc-list">${ds.unfinishedDocs
-          .slice(0, 8)
-          .map(
-            ({ doc, prog }) =>
-              `<div class="pd-doc-row"><span class="truncate">${esc(doc.title)}</span><div class="line">${
-                prog.state === 'key_only'
-                  ? `<small class="pd-key-tag">重点已核 · 余 ${prog.pendingOther} 条</small>`
-                  : `<small class="muted">未核</small>`
-              }${btn('pdopendoc:' + esc(doc.id) + ':' + (prog.state === 'key_only' ? '1' : '0'), prog.state === 'key_only' ? '看剩余' : '去阅卷', 'outline tiny')}</div></div>`,
-          )
-          .join('')}</div>`
+      ? `<div class="pd-doc-list">${ds.unfinishedDocs.slice(0, 8).map(renderUnfinishedRow).join('')}</div>${
+          extraUnfinished.length
+            ? `<details class="pd-heur-details mt6"><summary>展开其余 ${extraUnfinished.length} 份未核材料</summary><div class="pd-doc-list">${extraUnfinished.map(renderUnfinishedRow).join('')}</div></details>`
+            : ''
+        }`
       : '<p class="pd-empty">全部有效材料已整份核完。</p>'
   }`
 
